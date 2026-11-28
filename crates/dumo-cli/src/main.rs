@@ -19,6 +19,7 @@ mod migrate;
 mod music;
 mod refsubs;
 mod repack;
+mod rescue;
 mod rip;
 mod run;
 mod split;
@@ -142,7 +143,10 @@ enum Command {
         /// For a disc whose damage stops MakeMKV partway: `ddrescue` copies it to an
         /// image, retrying the bad patches and reading on past what it cannot get, and
         /// MakeMKV rips the image. What could not be read is blank in the image, so the
-        /// title it falls in has a glitch there rather than failing outright.
+        /// title it falls in has a glitch there rather than failing outright. A rip does
+        /// this by itself when the drive fails (see --no-rescue); this is for an image
+        /// made by hand. A DVD image whose navigation would stop MakeMKV is corrected on
+        /// a copy in the job, and the image itself is left as it is.
         #[arg(long, conflicts_with = "device", value_name = "FILE")]
         image: Option<PathBuf>,
         /// Rip only this title index. Default: every title long enough to qualify.
@@ -170,6 +174,16 @@ enum Command {
         /// that failed always leaves the disc where it is.
         #[arg(long)]
         no_eject: bool,
+        /// Stop when MakeMKV cannot rip a title from the drive, instead of imaging it.
+        ///
+        /// By default a DVD or Blu-ray that MakeMKV fails partway is imaged with
+        /// ddrescue, which reads on past damage and retries it, and the titles not yet
+        /// ripped are ripped from the image. On a DVD whose navigation stops MakeMKV (a
+        /// cell restarting its clock without the flag that says so), the flag is set on a
+        /// copy of the image first. The image is kept in the job until `clean
+        /// --discard-unfiled`.
+        #[arg(long)]
+        no_rescue: bool,
         /// Config file to use instead of the search path.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -264,6 +278,16 @@ enum Command {
         /// Rip a "play all" title too, instead of skipping it as redundant.
         #[arg(long)]
         keep_play_all: bool,
+        /// Stop when MakeMKV cannot rip a title from the drive, instead of imaging it.
+        ///
+        /// By default a DVD or Blu-ray that MakeMKV fails partway is imaged with
+        /// ddrescue, which reads on past damage and retries it, and the titles not yet
+        /// ripped are ripped from the image. On a DVD whose navigation stops MakeMKV (a
+        /// cell restarting its clock without the flag that says so), the flag is set on a
+        /// copy of the image first. The image is kept in the job until `clean
+        /// --discard-unfiled`.
+        #[arg(long)]
+        no_rescue: bool,
         /// Config file to use instead of the search path.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -642,9 +666,13 @@ fn main() -> Result<()> {
         Command::TagLibrary { apply, shows, movies, ids, only, batch, plan, config } => {
             tag::run(tag::TagArgs { apply, shows, movies, ids, only, batch, plan, config_file: config })
         }
-        Command::Watch { device, min_length, keep_play_all, config } => {
-            watch::run(watch::WatchArgs { device, min_length, keep_play_all, config_file: config })
-        }
+        Command::Watch { device, min_length, keep_play_all, no_rescue, config } => watch::run(watch::WatchArgs {
+            device,
+            min_length,
+            keep_play_all,
+            rescue: !no_rescue,
+            config_file: config,
+        }),
         Command::Rip {
             device,
             image,
@@ -654,6 +682,7 @@ fn main() -> Result<()> {
             yes,
             keep_play_all,
             no_eject,
+            no_rescue,
             config,
         } => rip::run(rip::RipArgs {
             device,
@@ -664,6 +693,7 @@ fn main() -> Result<()> {
             assume_yes: yes,
             keep_play_all,
             eject: !no_eject,
+            rescue: !no_rescue,
             config_file: config,
         })
         .map(|_| ()),

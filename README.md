@@ -156,19 +156,41 @@ is taken out and put back, so a bad disc cannot loop. Only one rip at a time may
 drive: a second `rip` of a drive already being ripped, by hand or by a watch, refuses to
 start.
 
-MakeMKV gives up on a whole title at the first sector it cannot read, so one scratch can
-cost every episode in a play-all. Such a disc can be copied to an image with `ddrescue`,
-which retries the bad patches and reads on past what it cannot get, and the image ripped
-with `rip --image`:
+MakeMKV gives up on a whole title at the first thing it cannot get through, so one
+scratch can cost every episode in a play-all. When it fails a title from the drive,
+`rip` (and so `watch` and `run`) images the disc with GNU ddrescue
+(`sudo apt install gddrescue`) and rips from the image what the drive did not give:
+
+1. ddrescue reads every sector that reads, skipping past the ones that do not, then goes
+   back over those with two retries. Its map of what was read is kept with the image.
+2. On a DVD, the image's navigation is checked. Some discs leave the STC discontinuity
+   flag off a cell whose video restarts its clock, as when each episode of a play-all
+   was authored on its own. Players cope; MakeMKV fails the title at that cell, on every
+   drive and on a perfect image, because nothing is wrong with the sectors. A cell is
+   only counted when its own navigation packs show the clock jump (where the cell
+   before it ends and where it picks up are both read from the image). The flag is set
+   on those cells in the IFO and its backup, **on a copy of the image**; the image stays
+   as ddrescue read it. The copy is read back to confirm that no such cell remains.
+3. MakeMKV scans the image and rips the titles still to come. Titles the drive already
+   gave are kept and not ripped again.
+
+Room is needed for the image and its copy (twice the disc) on top of the titles, and the
+rip refuses to start imaging without it. Both images stay in the job, under `image/`,
+until `clean <job> --discard-unfiled`, which treats them like any other unfiled content.
+The job records what was unread and each change made to the copy, and `identify`
+repeats a warning when part of the disc never read: those parts are zeros in the image,
+so a title across them glitches there instead of failing. Watch it before filing it.
+`--no-rescue` stops at the drive's failure instead.
+
+An image made by hand is ripped with `rip --image`, and a DVD image there gets the same
+check and corrected copy (in the job; the image given is never changed or cleaned up).
+With ddrescue's map beside it under the same name, what was unread is reported too:
 
 ```sh
 ddrescue -b 2048 -n /dev/sr0 disc.iso disc.map      # everything that reads easily
 ddrescue -b 2048 -r 3 /dev/sr0 disc.iso disc.map    # then retry the bad patches
 dump-o-matic rip --image disc.iso
 ```
-
-What could not be read is blank in the image, so the title it falls in has a glitch
-there instead of failing. Watch that part before filing it.
 
 Dialogue comes from a title's text subtitle track where it has one — on a DVD,
 MakeMKV turns the closed captions into one. A Blu-ray's subtitles are pictures instead,

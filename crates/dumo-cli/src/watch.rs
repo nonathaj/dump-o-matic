@@ -28,6 +28,7 @@ pub struct WatchArgs {
     pub device: Option<String>,
     pub min_length: u32,
     pub keep_play_all: bool,
+    pub rescue: bool,
     pub config_file: Option<PathBuf>,
 }
 
@@ -74,6 +75,7 @@ pub fn run(args: WatchArgs) -> Result<()> {
                 assume_yes: true,
                 keep_play_all: args.keep_play_all,
                 eject: true,
+                rescue: args.rescue,
                 config_file: args.config_file.clone(),
                 ..RipArgs::default()
             });

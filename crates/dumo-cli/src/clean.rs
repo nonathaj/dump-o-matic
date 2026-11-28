@@ -138,8 +138,22 @@ pub fn run(args: CleanArgs) -> Result<()> {
 
     for dir in &dirs {
         let Ok(job) = Job::load(dir) else { continue };
+        // A rip that failed outright leaves nothing to file, only the disc image it was
+        // being ripped from, when it got that far.
+        if discard_whole_rip && job.stage == JobStage::Failed {
+            let images = rescue_images(dir, &job);
+            if !images.is_empty() {
+                println!("{} failed; the disc image it kept is unfiled.", job.id);
+            }
+            unfiled_bytes += images.iter().map(|f| f.bytes).sum::<u64>();
+            unfiled.extend(images);
+            continue;
+        }
         if discard_whole_rip && job.stage == JobStage::Ripped && job.identification.is_none() {
             println!("{} was never identified; every title in it is unfiled.", job.id);
+            let images = rescue_images(dir, &job);
+            unfiled_bytes += images.iter().map(|f| f.bytes).sum::<u64>();
+            unfiled.extend(images);
             for a in &job.artifacts {
                 if !dir.join(&a.relative_path).is_file() {
                     continue;
@@ -233,6 +247,11 @@ pub fn run(args: CleanArgs) -> Result<()> {
                 }
             }
         }
+
+        // The disc image a rip was taken from holds the whole disc, filed or not.
+        let images = rescue_images(dir, &job);
+        unfiled_bytes += images.iter().map(|f| f.bytes).sum::<u64>();
+        unfiled.extend(images);
 
         for f in &id.files {
             let staged = cfg.staging.root.join(&f.path);
@@ -555,7 +574,8 @@ fn report_retained(
     if unfiled_bytes > 0 && !dropping_unfiled {
         println!(
             "Unfiled content retained ({}): titles that were never migrated — disc extras \
-             and the like. This is their only copy. Pass --discard-unfiled to drop them.",
+             and the like — and disc images rips were taken from. This is their only copy. \
+             Pass --discard-unfiled to drop them.",
             crate::migrate::human_size(unfiled_bytes)
         );
     }
@@ -624,6 +644,30 @@ fn prove_reproducible(f: &RawFile, cfg: &Config) -> Result<bool> {
     })();
     std::fs::remove_dir_all(&work).ok();
     result
+}
+
+/// The disc images a job keeps because its disc was ripped from an image, as unfiled
+/// content. Only those inside the job: an image given with `rip --image` is the
+/// operator's own file, recorded by its absolute path, and is never touched here.
+fn rescue_images(dir: &std::path::Path, job: &Job) -> Vec<RawFile> {
+    let Some(rescue) = &job.rescue else {
+        return Vec::new();
+    };
+    rescue
+        .images()
+        .into_iter()
+        .filter(|rel| !std::path::Path::new(rel).is_absolute() && !rel.contains(".."))
+        .filter_map(|rel| {
+            let bytes = std::fs::metadata(dir.join(rel)).ok().filter(|m| m.is_file())?.len();
+            Some(RawFile {
+                job_dir: dir.to_path_buf(),
+                job_id: job.id.clone(),
+                relative: rel.to_string(),
+                sha256: String::new(),
+                bytes,
+            })
+        })
+        .collect()
 }
 
 /// A file inside a job directory that a tier rule might release.
@@ -697,5 +741,31 @@ mod tests {
     fn video_rips_are_not_treated_as_reproducible() {
         assert_eq!(tier_of("raw/B1_t00.mkv"), Tier::Audit);
         assert_eq!(tier_of("raw/title.m2ts"), Tier::Audit);
+    }
+
+    /// The image a rip was taken from is unfiled content of its job; an image given by
+    /// hand with `rip --image` is the operator's file and is never offered for discard.
+    #[test]
+    fn a_kept_image_is_unfiled_but_one_given_by_hand_is_not() {
+        let dir = std::env::temp_dir().join(format!("dumo-clean-images-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/disc.iso"), b"disc").unwrap();
+        let mut job = Job::new("j".into(), "/dev/sr0".into());
+        job.rescue = Some(dumo_core::Rescue {
+            image: "image/disc.iso".into(),
+            // Recorded, but not on disk: nothing to offer.
+            patched_image: Some("image/disc-patched.iso".into()),
+            ..Default::default()
+        });
+        let found = rescue_images(&dir, &job);
+        assert_eq!(found.iter().map(|f| f.relative.as_str()).collect::<Vec<_>>(), ["image/disc.iso"]);
+        assert_eq!(found[0].bytes, 4);
+
+        job.rescue = Some(dumo_core::Rescue {
+            image: dir.join("image/disc.iso").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        assert!(rescue_images(&dir, &job).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

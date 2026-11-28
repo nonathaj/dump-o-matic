@@ -41,6 +41,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         assume_yes: args.assume_yes,
         keep_play_all: args.keep_play_all,
         eject: args.eject,
+        rescue: true,
         config_file: args.config_file.clone(),
     })?;
 

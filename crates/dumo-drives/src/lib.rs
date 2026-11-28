@@ -9,6 +9,7 @@
 
 mod device;
 mod discid;
+mod dvd;
 mod ioctl;
 mod iso9660;
 mod mmc;
@@ -16,6 +17,7 @@ mod probe;
 mod udf;
 
 pub use device::{eject, enumerate_drives, open_drive_status, read_drive, tray_state};
+pub use dvd::{find_stc_gaps, StcGap, STC_DISCONTINUITY};
 pub use probe::{probe_disc, probe_image};
 
 /// Errors from drive access and probing.

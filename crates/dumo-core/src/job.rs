@@ -274,6 +274,55 @@ pub struct Job {
     /// file is not a lost one, and `verify` must not report it as missing.
     #[serde(default)]
     pub reclaimed: Vec<String>,
+
+    /// Set when the disc could not be ripped straight from the drive and was imaged
+    /// instead, the titles then ripped from the image.
+    #[serde(default)]
+    pub rescue: Option<Rescue>,
+}
+
+/// How a disc was imaged so that it could be ripped, and what was done to the image.
+///
+/// The image is the whole disc and the only copy of anything not filed from it, so it
+/// is kept in the job until `clean` is asked to discard it. Where the image was changed,
+/// the change is on a copy, and both are recorded here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rescue {
+    /// Why the drive was given up on: the rip's error.
+    pub reason: String,
+    /// The image as ddrescue read it, relative to the job directory.
+    pub image: String,
+    /// ddrescue's map of what was read, relative to the job directory.
+    pub map: String,
+    /// The tool that read it, with its version.
+    pub imaged_with: String,
+    pub bytes: u64,
+    /// Stretches that could not be read, as (offset, length) in bytes. Zeros in the
+    /// image, so whatever they held is missing from the titles ripped across them.
+    #[serde(default)]
+    pub unread: Vec<(u64, u64)>,
+    /// The copy the titles were ripped from, when the image needed changing first.
+    #[serde(default)]
+    pub patched_image: Option<String>,
+    /// What was changed in that copy, one line per change.
+    #[serde(default)]
+    pub patches: Vec<String>,
+    /// Titles ripped from the image rather than the drive, by output name.
+    #[serde(default)]
+    pub titles_from_image: Vec<String>,
+}
+
+impl Rescue {
+    /// The image files kept in the job, relative to its directory.
+    pub fn images(&self) -> Vec<&str> {
+        std::iter::once(self.image.as_str())
+            .chain(self.patched_image.as_deref())
+            .collect()
+    }
+
+    pub fn unread_bytes(&self) -> u64 {
+        self.unread.iter().map(|r| r.1).sum()
+    }
 }
 
 impl Job {
@@ -293,6 +342,7 @@ impl Job {
             adopted_from: None,
             device_source: None,
             reclaimed: Vec::new(),
+            rescue: None,
         }
     }
 

@@ -1,12 +1,13 @@
 //! Adapters for external ripping tools.
 //!
 //! dump-o-matic does not implement disc I/O itself. It drives proven backends
-//! (MakeMKV for video discs; redumper for game, data and audio CDs; LAME to encode
-//! audio) as subprocesses
+//! (MakeMKV for video discs; redumper for game, data and audio CDs; ddrescue to image a
+//! video disc MakeMKV cannot rip straight through; LAME to encode audio) as subprocesses
 //! and parses their output into structured progress and results.
 
 pub mod audio;
 pub mod chdman;
+pub mod ddrescue;
 pub mod ffprobe;
 pub mod frames;
 pub mod id3;

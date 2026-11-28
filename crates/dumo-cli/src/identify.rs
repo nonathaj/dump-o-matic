@@ -268,6 +268,19 @@ fn identify_job(
 ) -> Result<()> {
     let mut job = Job::load(job_dir)?;
     println!("Job {} ({})", job.id, job.stage);
+    if let Some(r) = &job.rescue {
+        if !r.titles_from_image.is_empty() {
+            println!("  ripped from a disc image: {}", r.reason);
+        }
+        if r.unread_bytes() > 0 {
+            println!(
+                "  WARNING: {} of the disc never read and is blank in the image; a title \
+                 ripped across it glitches there. Watch these before filing: {}",
+                crate::rip::human_size(r.unread_bytes()),
+                r.titles_from_image.join(", ")
+            );
+        }
+    }
 
     // Content pulled off a storage device is identified from what the package says about
     // itself, not by matching a datfile, so it takes an entirely separate path.

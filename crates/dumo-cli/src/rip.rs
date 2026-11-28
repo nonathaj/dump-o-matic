@@ -9,11 +9,12 @@
 //! - The disc is never modified, and nothing outside the staging root is touched.
 
 use anyhow::{bail, Context, Result};
-use dumo_backends::{makemkv, redumper};
+use dumo_backends::{makemkv, redumper, BackendError};
 use dumo_core::config::{self, Config};
 use dumo_core::job::{self, Artifact, Job, JobStage};
-use dumo_core::{hash, MediaKind};
+use dumo_core::{hash, MediaKind, Rescue, TitleInfo};
 use std::io::Write;
+use crate::rescue;
 use std::path::{Path, PathBuf};
 
 /// Titles shorter than this are skipped by default: on a DVD they are menus, logos, and
@@ -35,6 +36,9 @@ pub struct RipArgs {
     pub keep_play_all: bool,
     /// Open the tray once the disc is ripped, so the next one can go in.
     pub eject: bool,
+    /// When MakeMKV cannot rip a title from the drive, image the disc and rip the rest
+    /// from the image, rather than stopping there.
+    pub rescue: bool,
     pub config_file: Option<PathBuf>,
 }
 
@@ -49,6 +53,7 @@ impl Default for RipArgs {
             assume_yes: false,
             keep_play_all: false,
             eject: true,
+            rescue: true,
             config_file: None,
         }
     }
@@ -241,34 +246,7 @@ fn rip_disc(args: RipArgs) -> Result<Option<String>> {
             }
             vec![t]
         }
-        None => {
-            // A play-all title duplicates the episodes it concatenates, so ripping it
-            // doubles the disk cost of the disc for no unique content — and hands
-            // identification a title that matches no episode.
-            let play_all = dumo_identify::playall::detect(&scan.titles);
-            match (&play_all, args.keep_play_all) {
-                (Some(p), false) => {
-                    println!("Skipping title {}: {}", p.index, p.evidence());
-                    println!(
-                        "  saves {:.2} GB; pass --keep-play-all to rip it anyway",
-                        p.estimated_bytes as f64 / 1e9
-                    );
-                    scan.titles
-                        .iter()
-                        .filter(|t| t.index != p.index)
-                        .map(|t| t.index)
-                        .collect()
-                }
-                (Some(p), true) => {
-                    println!(
-                        "Keeping title {} despite looking like a play-all (--keep-play-all)",
-                        p.index
-                    );
-                    scan.titles.iter().map(|t| t.index).collect()
-                }
-                (None, _) => scan.titles.iter().map(|t| t.index).collect(),
-            }
-        }
+        None => select_titles(&scan.titles, args.keep_play_all),
     };
 
     println!();
@@ -340,6 +318,21 @@ fn rip_disc(args: RipArgs) -> Result<Option<String>> {
         }
     }
 
+    // An image can be corrected where a disc cannot. Checked now, so a dry run says so.
+    let image_gaps = match (&args.image, probe.content.kind) {
+        (Some(image), MediaKind::DvdVideo) => {
+            let mut f = std::fs::File::open(image).with_context(|| format!("opening {}", image.display()))?;
+            dumo_drives::find_stc_gaps(&mut f).context("reading the image's navigation")?.len()
+        }
+        _ => 0,
+    };
+    if image_gaps > 0 {
+        println!(
+            "Image:     {image_gaps} cell(s) restart their clock without the STC discontinuity \
+             flag, which stops MakeMKV; a corrected copy is ripped instead"
+        );
+    }
+
     if args.dry_run {
         println!();
         println!("Dry run: would create {} and rip {} title(s).", job_dir.display(), selected.len());
@@ -364,43 +357,60 @@ fn rip_disc(args: RipArgs) -> Result<Option<String>> {
     let mut log = std::fs::File::create(&log_path)?;
 
     let started = std::time::Instant::now();
-    let mut last_render = std::time::Instant::now();
 
-    let rip_result = (|| -> Result<()> {
-        for (n, title) in selected.iter().enumerate() {
-            println!();
-            println!("Ripping title {title} ({} of {}) ...", n + 1, selected.len());
-            makemkv::rip(
-                &source,
-                &[*title],
-                &raw_dir,
-                args.min_length,
-                |p| {
-                    // Throttle redraws; MakeMKV emits progress very frequently.
-                    if last_render.elapsed().as_millis() < 250 {
-                        return;
-                    }
-                    last_render = std::time::Instant::now();
-                    match p.fraction {
-                        Some(f) => {
-                            print!("\r  {:<40} {:>5.1}%", truncate(&p.operation, 40), f * 100.0)
-                        }
-                        None => print!("\r  {:<40}       ", truncate(&p.operation, 40)),
-                    }
-                    let _ = std::io::stdout().flush();
-                },
-                |line| {
-                    let _ = writeln!(log, "{line}");
-                },
-            )?;
-            println!("\r  done{:<45}", "");
+    // A disc image given by hand: recorded as the source, and corrected on a copy in the
+    // job where its navigation would stop MakeMKV.
+    let mut source = source;
+    if let Some(image) = &args.image {
+        let mut rescue = Rescue {
+            reason: "ripped from an image given with --image".into(),
+            image: image.canonicalize().unwrap_or_else(|_| image.clone()).to_string_lossy().to_string(),
+            bytes: std::fs::metadata(image).map(|m| m.len()).unwrap_or(0),
+            ..Rescue::default()
+        };
+        // ddrescue's map beside it, when there is one, says what was never read.
+        if let Ok(map) = dumo_backends::ddrescue::read_map(&image.with_extension("map")) {
+            if map.size() > 0 {
+                rescue.map = image.with_extension("map").to_string_lossy().to_string();
+                rescue.unread = map.unread();
+                rescue::report_unread(&rescue);
+            }
         }
-        Ok(())
-    })();
+        if image_gaps > 0 {
+            println!();
+            println!("Correcting the image's navigation ...");
+            let rip_from = rescue::correct_image(image, &job_dir, &mut rescue)?;
+            source = makemkv::Source::Image(rip_from);
+        }
+        rescue.titles_from_image = scan
+            .titles
+            .iter()
+            .filter(|t| selected.contains(&t.index))
+            .map(|t| t.output_name.clone())
+            .collect();
+        job.rescue = Some(rescue);
+        job.save(&job_dir)?;
+    }
+
+    let rip_result = match rip_titles(&source, &selected, &raw_dir, args.min_length, &mut log) {
+        Ok(()) => Ok(()),
+        Err((done, e)) if args.rescue && args.image.is_none() && rescuable(&e) => rip_from_image(
+            &cfg,
+            &args,
+            &device,
+            &mut job,
+            (&job_dir, &raw_dir),
+            &scan.titles,
+            (&selected[..done], selected[done]),
+            &e,
+            &mut log,
+        ),
+        Err((_, e)) => Err(e),
+    };
 
     if let Err(e) = rip_result {
         job.stage = JobStage::Failed;
-        job.error = Some(e.to_string());
+        job.error = Some(format!("{e:#}"));
         job.save(&job_dir)?;
         eprintln!();
         eprintln!("Rip failed: {e}");
@@ -458,12 +468,203 @@ fn rip_disc(args: RipArgs) -> Result<Option<String>> {
     );
     println!("Job:      {}", job_dir.display());
     println!("Manifest: {}", job_dir.join(job::MANIFEST_NAME).display());
+    if let Some(r) = &job.rescue {
+        // Only the images in the job; one given with --image is the operator's own.
+        for image in r.images().into_iter().filter(|i| !Path::new(i).is_absolute()) {
+            println!(
+                "Image:    {} ({}), kept until `clean --discard-unfiled` once the titles are filed",
+                job_dir.join(image).display(),
+                human_size(r.bytes)
+            );
+        }
+        if r.unread_bytes() > 0 {
+            println!(
+                "WARNING:  {} of the disc never read; watch the titles before filing them.",
+                human_size(r.unread_bytes())
+            );
+        }
+    }
     println!();
     println!("The disc has not been modified and nothing has been deleted.");
     println!("Next: dump-o-matic identify {job_id}");
     println!("      or --set with the other discs of a box set, to solve them together.");
 
     Ok(Some(job_id))
+}
+
+/// Choose the titles to rip: all of them, less a play-all.
+///
+/// A play-all title duplicates the episodes it concatenates, so ripping it doubles the
+/// disk cost of the disc for no unique content — and hands identification a title that
+/// matches no episode.
+fn select_titles(titles: &[TitleInfo], keep_play_all: bool) -> Vec<u32> {
+    let play_all = dumo_identify::playall::detect(titles);
+    match (&play_all, keep_play_all) {
+        (Some(p), false) => {
+            println!("Skipping title {}: {}", p.index, p.evidence());
+            println!(
+                "  saves {:.2} GB; pass --keep-play-all to rip it anyway",
+                p.estimated_bytes as f64 / 1e9
+            );
+            titles.iter().filter(|t| t.index != p.index).map(|t| t.index).collect()
+        }
+        (Some(p), true) => {
+            println!(
+                "Keeping title {} despite looking like a play-all (--keep-play-all)",
+                p.index
+            );
+            titles.iter().map(|t| t.index).collect()
+        }
+        (None, _) => titles.iter().map(|t| t.index).collect(),
+    }
+}
+
+/// Rip each title in turn into `raw_dir`. On failure, how many were ripped before it,
+/// and the error.
+fn rip_titles(
+    source: &makemkv::Source,
+    titles: &[u32],
+    raw_dir: &Path,
+    min_length: u32,
+    log: &mut std::fs::File,
+) -> std::result::Result<(), (usize, anyhow::Error)> {
+    let mut last_render = std::time::Instant::now();
+    for (n, title) in titles.iter().enumerate() {
+        println!();
+        println!("Ripping title {title} ({} of {}) ...", n + 1, titles.len());
+        makemkv::rip(
+            source,
+            &[*title],
+            raw_dir,
+            min_length,
+            |p| {
+                // Throttle redraws; MakeMKV emits progress very frequently.
+                if last_render.elapsed().as_millis() < 250 {
+                    return;
+                }
+                last_render = std::time::Instant::now();
+                match p.fraction {
+                    Some(f) => print!("\r  {:<40} {:>5.1}%", truncate(&p.operation, 40), f * 100.0),
+                    None => print!("\r  {:<40}       ", truncate(&p.operation, 40)),
+                }
+                let _ = std::io::stdout().flush();
+            },
+            |line| {
+                let _ = writeln!(log, "{line}");
+            },
+        )
+        .map_err(|e| (n, anyhow::Error::from(e)))?;
+        println!("\r  done{:<45}", "");
+    }
+    Ok(())
+}
+
+/// A failure an image might get past: MakeMKV ran and gave up on the title. Not one
+/// where it could not run at all.
+fn rescuable(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<BackendError>(),
+        Some(BackendError::Reported { .. } | BackendError::Failed { .. })
+    )
+}
+
+/// After MakeMKV failed a title from the drive: image the disc, correct the image where
+/// its navigation would stop MakeMKV again, and rip from it what the drive did not give.
+///
+/// The titles already ripped from the drive are kept, and not ripped twice: the image is
+/// the same disc, so its titles carry the same names.
+#[allow(clippy::too_many_arguments)]
+fn rip_from_image(
+    cfg: &Config,
+    args: &RipArgs,
+    device: &str,
+    job: &mut Job,
+    (job_dir, raw_dir): (&Path, &Path),
+    disc_titles: &[TitleInfo],
+    (done, failed): (&[u32], u32),
+    error: &anyhow::Error,
+    log: &mut std::fs::File,
+) -> Result<()> {
+    let name_of = |i: u32| {
+        disc_titles
+            .iter()
+            .find(|t| t.index == i)
+            .map(|t| t.output_name.clone())
+            .unwrap_or_default()
+    };
+    let done_names: Vec<String> = done.iter().map(|&i| name_of(i)).collect();
+    println!();
+    println!("MakeMKV could not rip title {failed} from the drive: {error:#}");
+    println!("Imaging the disc instead, to rip it from the image.");
+
+    // What MakeMKV left of the failed title would be hashed in with the rest.
+    let partial = raw_dir.join(name_of(failed));
+    if partial.is_file() {
+        let aside = job_dir.join("partial");
+        std::fs::create_dir_all(&aside)?;
+        std::fs::rename(&partial, aside.join(name_of(failed)))?;
+        println!("  the drive's partial rip of title {failed} is set aside in {}", aside.display());
+    }
+
+    let remaining: u64 = disc_titles
+        .iter()
+        .filter(|t| job.selected_titles.contains(&t.index) && !done.contains(&t.index))
+        .map(|t| t.estimated_bytes)
+        .sum();
+    let mut rescue = rescue::image_disc(
+        cfg,
+        device,
+        job_dir,
+        job.probe.as_ref().and_then(|p| p.capacity_bytes),
+        remaining,
+        &format!("MakeMKV failed title {failed} from the drive: {error:#}"),
+        log,
+    )?;
+    job.rescue = Some(rescue.clone());
+    job.save(job_dir)?;
+
+    let image = job_dir.join(&rescue.image);
+    let rip_from = if job.probe.as_ref().map(|p| p.content.kind) == Some(MediaKind::DvdVideo) {
+        println!("Checking the image's navigation ...");
+        rescue::correct_image(&image, job_dir, &mut rescue)?
+    } else {
+        image
+    };
+    job.rescue = Some(rescue.clone());
+    job.save(job_dir)?;
+
+    let source = makemkv::Source::Image(rip_from);
+    println!("Scanning the image ...");
+    let scan = makemkv::scan(&source, args.min_length).context("scanning the image")?;
+    let wanted: Vec<u32> = match args.title {
+        Some(t) => {
+            let name = name_of(t);
+            scan.titles.iter().filter(|x| x.output_name == name).map(|x| x.index).collect()
+        }
+        None => select_titles(&scan.titles, args.keep_play_all),
+    };
+    let todo: Vec<&TitleInfo> = scan
+        .titles
+        .iter()
+        .filter(|t| wanted.contains(&t.index) && !done_names.contains(&t.output_name))
+        .collect();
+    if todo.is_empty() {
+        bail!("the image has no title left to rip beyond what the drive already gave");
+    }
+    job.titles = scan.titles.clone();
+    job.selected_titles = scan
+        .titles
+        .iter()
+        .filter(|t| done_names.contains(&t.output_name) || todo.iter().any(|d| d.index == t.index))
+        .map(|t| t.index)
+        .collect();
+    rescue.titles_from_image = todo.iter().map(|t| t.output_name.clone()).collect();
+    job.rescue = Some(rescue);
+    job.save(job_dir)?;
+
+    let indices: Vec<u32> = todo.iter().map(|t| t.index).collect();
+    rip_titles(&source, &indices, raw_dir, args.min_length, log)
+        .map_err(|(_, e)| e.context("ripping from the image, after the drive failed"))
 }
 
 /// Rip a game or data disc with redumper, producing an archival image.
