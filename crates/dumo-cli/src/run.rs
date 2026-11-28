@@ -80,6 +80,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         specials: false,
         folder: false,
         extras_disc: false,
+        series: false,
         extras: Vec::new(),
         drop_tracks: Vec::new(),
         by_reference: false,

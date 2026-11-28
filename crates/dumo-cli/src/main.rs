@@ -375,13 +375,21 @@ enum Command {
         #[arg(long)]
         folder: bool,
         /// This disc holds the extras of the film named by --show ("Title (Year)"),
-        /// not the film itself. Its titles are listed and filed with --extra.
+        /// not the film itself, or with --series of the series. Its titles are listed
+        /// and filed with --extra.
         #[arg(long)]
         extras_disc: bool,
-        /// File a title as an extra of the film, in the Plex folder for its kind:
-        /// `title_t03.mkv=Featurettes/The Making of Beavers`. The kinds are Behind The
-        /// Scenes, Deleted Scenes, Featurettes, Interviews, Scenes, Shorts, Trailers and
-        /// Other. Repeatable. Names are given by hand, so filing needs
+        /// With --extras-disc: the extras are of the series named by --show ("Name" or
+        /// "Name (Year)"), and go in the show's folder beside its seasons.
+        ///
+        /// Also for a series disc whose episodes are already filed: run identify on the
+        /// same job again with --extras-disc --series to file the extras left in it.
+        #[arg(long, requires = "extras_disc")]
+        series: bool,
+        /// File a title as an extra of the film or series, in the Plex folder for its
+        /// kind: `title_t03.mkv=Featurettes/The Making of Beavers`. The kinds are Behind
+        /// The Scenes, Deleted Scenes, Featurettes, Interviews, Scenes, Shorts, Trailers
+        /// and Other. Repeatable. Names are given by hand, so filing needs
         /// --apply --accept-inferred.
         #[arg(long = "extra", value_name = "TITLE=Category/Name")]
         extras: Vec<String>,
@@ -710,6 +718,7 @@ fn main() -> Result<()> {
             specials,
             folder,
             extras_disc,
+            series,
             extras,
             drop_tracks,
             by_reference,
@@ -731,6 +740,7 @@ fn main() -> Result<()> {
                 specials,
                 folder,
                 extras_disc,
+            series,
                 extras,
                 drop_tracks,
                 by_reference,

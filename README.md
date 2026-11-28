@@ -388,6 +388,18 @@ an extra is, so the names are given by hand; a title left unnamed stays in the j
 filing needs `--apply --accept-inferred` as for any inferred match. A film filed without
 extras stays a bare file, as before.
 
+A series keeps its extras the same way, in the show's folder beside its seasons:
+
+```text
+tv/Robot Chicken (2005) {tmdb-709}/Season 03/…
+tv/Robot Chicken (2005) {tmdb-709}/Shorts/Law & Order KFC.mkv
+```
+
+Its episodes are filed first, as usual; then the extras left in the job (or a disc of
+nothing but extras) are named with `--extras-disc --series --show "Robot Chicken"` and an
+`--extra` for each. Add the year to `--show` where several series share a name. `--extra`
+on a series disc without `--extras-disc --series` is refused rather than ignored.
+
 Shows and films are filed with the TMDB tag Plex asks for, which tells it exactly which
 entry a folder or film is: `tv/Robot Chicken (2005) {tmdb-709}/Season 01/…`. Where the
 library already has a folder or film with that tag, under whatever spelling, it is filed

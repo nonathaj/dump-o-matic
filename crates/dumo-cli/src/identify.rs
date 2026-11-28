@@ -45,7 +45,9 @@ pub struct IdentifyArgs {
     pub folder: bool,
     /// This disc holds the extras of the film named by `show`, not the film.
     pub extras_disc: bool,
-    /// `TITLE=Category/Name` for each title that is an extra of the film.
+    /// With `extras_disc`: the extras are of the series named by `show`, not a film.
+    pub series: bool,
+    /// `TITLE=Category/Name` for each title that is an extra of the film or series.
     pub extras: Vec<String>,
     /// `TITLE=TRACK[,TRACK]`: tracks of a film's titles to leave out, by hand.
     pub drop_tracks: Vec<String>,
@@ -64,6 +66,8 @@ pub struct IdentifyArgs {
 pub struct MovieOptions {
     pub folder: bool,
     pub extras_disc: bool,
+    /// The extras disc is a series', filed in the show's folder.
+    pub series: bool,
     pub extras: Vec<String>,
     /// Tracks to leave out of a title as it is filed, by mkvmerge track id.
     pub drop_tracks: Vec<TrackDrop>,
@@ -210,6 +214,7 @@ pub fn run(args: IdentifyArgs) -> Result<()> {
     let movie = MovieOptions {
         folder: args.folder,
         extras_disc: args.extras_disc,
+        series: args.series,
         extras: args.extras.clone(),
         drop_tracks: drop_tracks.clone(),
         by_reference: args.by_reference,
@@ -1371,11 +1376,28 @@ fn analyse_video(
     // season. That one is tried as a film first and kept as one only if a film's
     // listed runtime fits its longest title; otherwise it goes on to be matched as
     // episodes, where a feature length title would fit nothing anyway.
+    if movie.extras_disc && movie.series {
+        return identify_series_extras(job, &analysis, &client, &query, cfg, apply, accept_inferred, movie);
+    }
     if movie.extras_disc {
         identify_film_extras(job, &analysis, &client, &query, cfg, apply, accept_inferred, movie)?;
         return Ok(());
     }
+    if movie.series {
+        bail!("--series names whose extras a disc holds, so it goes with --extras-disc");
+    }
+    // A film's extras can be filed beside it, but a series disc's episodes are matched
+    // and filed on their own; its extras are filed in a run of their own.
+    let series_extras_hint = || {
+        anyhow::anyhow!(
+            "--extra on a series disc: file its episodes first, then its extras from the \
+             same job with --extras-disc --series --extra ..."
+        )
+    };
     if movie.by_reference {
+        if !movie.extras.is_empty() {
+            return Err(series_extras_hint());
+        }
         let season = dumo_identify::matching::season_number_from_label(&label);
         return identify_by_reference(job, &analysis, &client, &query, season, cfg, apply, accept_inferred);
     }
@@ -1393,6 +1415,9 @@ fn analyse_video(
             }
         }
         Some(video::MediaCategory::Tv) => {}
+    }
+    if !movie.extras.is_empty() {
+        return Err(series_extras_hint());
     }
 
     println!();
@@ -2216,7 +2241,110 @@ fn identify_film_extras(
     let folder = library_name(cfg, "movies", film.id)
         .unwrap_or_else(|| extras::film_folder(&sanitise(&film.title), film.year(), film.id));
     println!("  Film: {folder}  [tmdb:{}]  — extras go in movies/{folder}/", film.id);
+    let year_part = film.year().map(|y| format!(" ({y})")).unwrap_or_default();
+    file_named_extras(
+        job,
+        analysis,
+        cfg,
+        (apply, accept_inferred),
+        opts,
+        NamedExtras {
+            title: &format!("{}{year_part}", film.title),
+            slug: "movies",
+            matched_on: "inference (film named by hand; extras named by hand)",
+            source: &format!("tmdb movie {}", film.id),
+            path: &|category, name, ext| extras::extra_path(&folder, category, name, ext),
+        },
+    )
+}
+
+/// A disc of a series' extras, or the extras left in a job once its episodes are filed.
+///
+/// The series is found by `query` ("Name" or "Name (Year)") so the extras land in the
+/// show's own folder, where Plex reads a show's extras from a subfolder per kind. As with
+/// a film's, nothing names an extra but the operator, so a title left unnamed stays in
+/// the job.
+#[allow(clippy::too_many_arguments)]
+fn identify_series_extras(
+    job: &Job,
+    analysis: &dumo_identify::DiscAnalysis,
+    client: &dumo_identify::tmdb::TmdbClient,
+    query: &str,
+    cfg: &Config,
+    apply: bool,
+    accept_inferred: bool,
+    opts: &MovieOptions,
+) -> Result<()> {
+    use dumo_identify::{extras, movie};
+
+    let (name, year) = movie::split_year(query);
+    println!();
+    println!("  Extras of a series: searching TMDB for {name:?} ...");
+    let found = client.search_tv(&name).context("searching TMDB")?;
+    let exact: Vec<_> = found
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case(name.trim()))
+        .filter(|s| year.map(|y| s.year() == Some(y)).unwrap_or(true))
+        .collect();
+    let series = match (exact.as_slice(), found.first()) {
+        ([one], _) => *one,
+        ([], Some(first)) if year.map(|y| first.year() == Some(y)).unwrap_or(true) => first,
+        ([], _) => {
+            println!("  No series matched. Name it with --show \"<name>\" or \"<name> (<year>)\".");
+            return Ok(());
+        }
+        (_, _) => {
+            println!("  Several series share that name; add the year to --show, e.g. \"Name (2005)\".");
+            return Ok(());
+        }
+    };
+    let show = match series.year() {
+        Some(y) => format!("{} ({y})", sanitise(&series.name)),
+        None => sanitise(&series.name),
+    };
+    let folder = show_folder(cfg, &show, Some(series.id));
+    println!("  Series: {folder}  [tmdb:{}]  — extras go in tv/{folder}/", series.id);
+    file_named_extras(
+        job,
+        analysis,
+        cfg,
+        (apply, accept_inferred),
+        opts,
+        NamedExtras {
+            title: &show,
+            slug: "tv",
+            matched_on: "inference (series named by hand; extras named by hand)",
+            source: &format!("tmdb series {}", series.id),
+            path: &|category, name, ext| extras::show_extra_path(&folder, category, name, ext),
+        },
+    )
+}
+
+/// Where a disc's extras go and how their filing is recorded.
+struct NamedExtras<'a> {
+    /// The film or series, as its filings record it: `Name (Year)`.
+    title: &'a str,
+    /// `movies` or `tv`.
+    slug: &'a str,
+    matched_on: &'a str,
+    source: &'a str,
+    /// The staging-relative path of an extra, from its kind, name and extension.
+    path: &'a dyn Fn(dumo_identify::extras::Category, &str, &str) -> String,
+}
+
+/// List a disc's titles with the extra each was named as, and file those that were.
+fn file_named_extras(
+    job: &Job,
+    analysis: &dumo_identify::DiscAnalysis,
+    cfg: &Config,
+    (apply, accept_inferred): (bool, bool),
+    opts: &MovieOptions,
+    to: NamedExtras,
+) -> Result<()> {
+    use dumo_identify::extras;
+
     let named = read_extras(analysis, &opts.extras, None)?;
+    let shown = format!("ready/{}/", to.slug);
     let mut items = Vec::new();
     println!();
     println!("  Titles:");
@@ -2224,8 +2352,8 @@ fn identify_film_extras(
         let n = t.name.trim_start_matches("raw/");
         match named.iter().find(|x| x.title_name == n) {
             Some(x) => {
-                let rel = extras::extra_path(&folder, x.category, &sanitise(&x.name), &extension_of(analysis, n));
-                println!("    {n:<16} {:>9}  -> {}", t.duration_hms(), rel.trim_start_matches("ready/movies/"));
+                let rel = (to.path)(x.category, &sanitise(&x.name), &extension_of(analysis, n));
+                println!("    {n:<16} {:>9}  -> {}", t.duration_hms(), rel.trim_start_matches(shown.as_str()));
                 items.push((n.to_string(), rel));
             }
             None => println!("    {n:<16} {:>9}  not named; stays in the job", t.duration_hms()),
@@ -2248,15 +2376,14 @@ fn identify_film_extras(
         println!("  --apply given without --accept-inferred, so nothing was filed.");
         return Ok(());
     }
-    let year_part = film.year().map(|y| format!(" ({y})")).unwrap_or_default();
     let failures = file_titles(
         &job.id,
         &items,
-        &format!("{}{year_part}", film.title),
-        "movies",
-        "inference (film named by hand; extras named by hand)",
+        to.title,
+        to.slug,
+        to.matched_on,
         Confidence::Weak,
-        &format!("tmdb movie {}", film.id),
+        to.source,
         &opts.drop_tracks,
         &opts.keep_languages,
         cfg,

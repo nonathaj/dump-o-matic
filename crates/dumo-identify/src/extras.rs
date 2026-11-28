@@ -13,6 +13,9 @@
 //!
 //! The name of an extra's file is what Plex shows for it, and the subfolders cannot be
 //! nested.
+//!
+//! A series keeps its extras the same way, in its own folder beside the seasons:
+//! `Show (Year) {tmdb-ID}/Behind The Scenes/Making the Season.mkv`.
 
 use std::fmt;
 
@@ -133,6 +136,12 @@ pub fn extra_path(folder: &str, category: Category, name: &str, ext: &str) -> St
     format!("ready/movies/{folder}/{}/{name}.{ext}", category.folder())
 }
 
+/// Staging-relative path of one extra of the series in `folder`: beside its season
+/// folders, in the same subfolder per kind a film's extras use.
+pub fn show_extra_path(folder: &str, category: Category, name: &str, ext: &str) -> String {
+    format!("ready/tv/{folder}/{}/{name}.{ext}", category.folder())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +194,14 @@ mod tests {
         assert_eq!(
             extra_path(&folder, Category::DeletedScenes, "Cut Scene", "mkv"),
             "ready/movies/Hundreds of Beavers (2022) {tmdb-1011985}/Deleted Scenes/Cut Scene.mkv"
+        );
+    }
+
+    #[test]
+    fn a_series_keeps_its_extras_beside_its_seasons() {
+        assert_eq!(
+            show_extra_path("Robot Chicken (2005) {tmdb-709}", Category::Shorts, "Law & Order KFC", "mkv"),
+            "ready/tv/Robot Chicken (2005) {tmdb-709}/Shorts/Law & Order KFC.mkv"
         );
     }
 }
