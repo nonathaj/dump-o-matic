@@ -2749,6 +2749,15 @@ fn identify_bonus_disc(
         let Some((title_name, code)) = a.split_once('=') else {
             anyhow::bail!("--assign {a:?}: expected TITLE=S00Enn");
         };
+        // `TITLE=extra` leaves a title out, as on an episode disc: one the dialogue matched
+        // to a special it is not, such as an episode filed from this disc already.
+        if code.trim().eq_ignore_ascii_case("extra") {
+            if !titles.iter().any(|t| t.name == title_name.trim()) {
+                anyhow::bail!("--assign {a:?}: this disc has no title named {title_name:?}");
+            }
+            result.matched.retain(|(m, _)| m.title_name != title_name.trim());
+            continue;
+        }
         let number = code
             .trim()
             .to_ascii_uppercase()
