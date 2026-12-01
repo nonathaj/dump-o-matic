@@ -137,6 +137,12 @@ pub fn run(args: IdentifyArgs) -> Result<()> {
              give every title a --assign, and do not combine it with --set or --by-reference"
         );
     }
+    if args.by_reference && !args.assign.is_empty() {
+        bail!(
+            "--by-reference places every title by its dialogue and takes no --assign; \
+             to place titles by hand, leave out --by-reference"
+        );
+    }
     if !drop_tracks.is_empty() && (args.set || args.by_reference || args.specials || !args.assign.is_empty()) {
         bail!("--drop-track is for a film disc; it cannot be combined with --set, --by-reference, --specials or --assign");
     }
@@ -2772,8 +2778,14 @@ fn identify_bonus_disc(
         };
         result.matched.retain(|(m, _)| m.title_name != title.name);
         result.unmatched.retain(|(name, _)| *name != title.name);
-        if result.matched.iter().any(|(m, _)| m.episode.number == number) {
-            anyhow::bail!("--assign {a:?}: another title is already filed as S00E{number:02}");
+        // Two titles assigned the one special is a mistake; a title the dialogue put
+        // there gives way to the one placed by hand, and is left unplaced.
+        if let Some(i) = result.matched.iter().position(|(m, _)| m.episode.number == number) {
+            if result.matched[i].1.is_nan() {
+                anyhow::bail!("--assign {a:?}: another title is also assigned S00E{number:02}");
+            }
+            let (m, margin) = result.matched.remove(i);
+            result.unmatched.push((m.title_name.clone(), Some((m, margin))));
         }
         let mins = title.duration_secs / 60.0;
         result.matched.push((
