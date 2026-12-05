@@ -18,12 +18,27 @@ pub struct Candidate {
     pub duration_secs: f64,
 }
 
+/// A title shorter than this share of the episode's running time is a piece of it, not a
+/// version of it.
+const MIN_VERSION_SHARE: f64 = 0.5;
+
 /// The one to keep, by position: the sharpest picture, then the fewest audio tracks — a
 /// version carrying commentaries has more — then the running time closest to
 /// `target_secs`, then the first on the disc.
+///
+/// Titles under half the episode's length — `target_secs`, or the longest candidate's
+/// when that is unknown — are not versions but clips of it, such as a scene with its
+/// original cast, and are passed over while any title of the full length is there. A
+/// clip carries one audio track where the episode carries a dozen languages, so it
+/// would otherwise win on audio tracks.
 pub fn keep(candidates: &[Candidate], target_secs: Option<f64>) -> Option<usize> {
     let off = |c: &Candidate| target_secs.map(|t| (c.duration_secs - t).abs()).unwrap_or(0.0);
-    (0..candidates.len()).min_by(|&a, &b| {
+    let full = target_secs
+        .or_else(|| candidates.iter().map(|c| c.duration_secs).reduce(f64::max))
+        .unwrap_or(0.0);
+    let whole = |c: &Candidate| c.duration_secs >= full * MIN_VERSION_SHARE;
+    let any_whole = candidates.iter().any(whole);
+    (0..candidates.len()).filter(|&i| !any_whole || whole(&candidates[i])).min_by(|&a, &b| {
         let (ca, cb) = (&candidates[a], &candidates[b]);
         cb.height
             .cmp(&ca.height)
@@ -146,6 +161,18 @@ mod tests {
         let titles = [c("t14", 1080, 2, 1387.0), c("t07", 1080, 1, 1387.0)];
         assert_eq!(keep(&titles, None), Some(1));
         assert_eq!(keep(&[], None), None);
+    }
+
+    #[test]
+    fn passes_over_a_clip_of_the_episode_for_the_episode() {
+        // TNG S03E22 on Blu-ray: a five-minute scene with the original guest cast, one
+        // audio track, and the episode in a dozen languages.
+        let titles = [c("t00", 1080, 1, 307.0), c("t04", 1080, 6, 2765.0)];
+        assert_eq!(keep(&titles, Some(2760.0)), Some(1));
+        // With no running time listed, the longest title stands for the episode.
+        assert_eq!(keep(&titles, None), Some(1));
+        // A title that is all there is, however short, is still kept.
+        assert_eq!(keep(&titles[..1], Some(2760.0)), Some(0));
     }
 
     fn words(seed: u64, n: usize) -> String {
