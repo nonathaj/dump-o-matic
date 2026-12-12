@@ -2511,6 +2511,21 @@ fn identify_by_reference(
         let name = t.name.trim_start_matches("raw/").to_string();
         let phrases = dialogue.get(&name).cloned().unwrap_or_else(|| transcript::Phrases::from_text(""));
         let line = match transcript::place(&phrases, &references) {
+            Some((at, Verdict::Confirmed { share, .. }))
+                if dumo_identify::versions::is_clip(
+                    t.duration_secs,
+                    listing.episodes[at].runtime_mins.map(|m| f64::from(m) * 60.0),
+                ) =>
+            {
+                let e = &listing.episodes[at];
+                format!(
+                    "not placed: a clip of S{season:02}E{:02} ({:.0}%), {:.0} min of its {} min",
+                    e.number,
+                    share * 100.0,
+                    t.duration_secs / 60.0,
+                    e.runtime_mins.unwrap_or_default()
+                )
+            }
             Some((at, Verdict::Confirmed { share, next_best })) => {
                 let e = &listing.episodes[at];
                 placed.push(dumo_identify::matching::TitleMatch {

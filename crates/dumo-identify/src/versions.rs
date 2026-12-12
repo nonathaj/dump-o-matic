@@ -48,6 +48,18 @@ pub fn keep(candidates: &[Candidate], target_secs: Option<f64>) -> Option<usize>
     })
 }
 
+/// A title shorter than this share of the episode's running time is a clip of it — a
+/// scene, deleted scenes — and is not placed at it even when its dialogue is the
+/// episode's. A third leaves room for a title that is one half of an episode the
+/// listing counts as one of double length.
+const MIN_PLACED_SHARE: f64 = 1.0 / 3.0;
+
+/// Whether a title is too short to be the episode its dialogue matches, given the
+/// episode's running time. An unknown running time decides nothing.
+pub fn is_clip(duration_secs: f64, runtime_secs: Option<f64>) -> bool {
+    runtime_secs.map_or(false, |r| duration_secs < r * MIN_PLACED_SHARE)
+}
+
 /// Which part of an episode a title holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Piece {
@@ -161,6 +173,16 @@ mod tests {
         let titles = [c("t14", 1080, 2, 1387.0), c("t07", 1080, 1, 1387.0)];
         assert_eq!(keep(&titles, None), Some(1));
         assert_eq!(keep(&[], None), None);
+    }
+
+    #[test]
+    fn a_clip_is_not_the_episode_but_a_half_of_a_double_episode_is() {
+        // TNG S04E12's deleted scenes: 6.5 minutes of a 46-minute episode.
+        assert!(is_clip(394.0, Some(2760.0)));
+        // One half of a two-parter TMDB lists as a single 92-minute episode.
+        assert!(!is_clip(2765.0, Some(5520.0)));
+        assert!(!is_clip(2765.0, Some(2760.0)));
+        assert!(!is_clip(394.0, None));
     }
 
     #[test]
