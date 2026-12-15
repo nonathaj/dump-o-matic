@@ -1325,7 +1325,29 @@ fn analyse_video(
     // Present titles in disc order, which is the ordering an episode set follows.
     inputs.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let analysis = video::analyse(&inputs, analysis_params(movie.min_length));
+    let params = analysis_params(movie.min_length);
+    let mut analysis = video::analyse(&inputs, params);
+    // Feature-length "episodes" may be one film twice, as a decoy playlist; their
+    // dialogue says which. Not where titles are named by hand as episodes or specials.
+    if assign.is_empty() && !specials && !movie.extras_disc && video::may_be_one_film(&analysis, params) {
+        let dialogue: Vec<(String, dumo_identify::transcript::Phrases)> = analysis
+            .main_titles()
+            .map(|t| {
+                print!("  reading dialogue from {} to compare ... ", t.name);
+                std::io::stdout().flush().ok();
+                let p = dumo_backends::subtitles::extract_text(&job_dir.join(&t.name), DIALOGUE_WINDOW_SECS)
+                    .map(|srt| {
+                        dumo_identify::transcript::Phrases::from_text(&dumo_backends::subtitles::dialogue_text(&srt))
+                    })
+                    .unwrap_or_else(|_| dumo_identify::transcript::Phrases::from_text(""));
+                println!("{} phrases", p.len());
+                (t.name.clone(), p)
+            })
+            .collect();
+        if let Some(one) = video::one_film(&analysis, params, &dialogue) {
+            analysis = one;
+        }
+    }
 
     println!("  Disc shape: {}", analysis.shape);
     if let Some(c) = analysis.category {

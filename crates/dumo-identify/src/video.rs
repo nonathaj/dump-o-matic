@@ -510,6 +510,113 @@ pub fn analyse(titles: &[TitleInput], params: AnalysisParams) -> DiscAnalysis {
     }
 }
 
+/// Share of the shorter's dialogue that feature-length titles must have in common to be
+/// one film rather than episodes.
+///
+/// Different episodes of one series share 2.6% to 5.3% of their phrases (see
+/// [`crate::transcript::MIN_SAME_SHARE`]). The decoy playlist on the Super 8 DVD, the
+/// film's scenes in a scrambled order, shares 99.4% with the film. Half sits far from
+/// both; another cut of the film, missing or adding a few scenes, clears it as well.
+pub const SAME_FILM_SHARE: f64 = 0.5;
+
+/// Whether the structure alone calls a disc's main titles episodes while every one of
+/// them is feature length: the case where [`one_film`] could say otherwise, and the
+/// only one worth reading the titles' dialogue for.
+pub fn may_be_one_film(analysis: &DiscAnalysis, params: AnalysisParams) -> bool {
+    let mains: Vec<_> = analysis.main_titles().collect();
+    analysis.shape == DiscShape::Series
+        && mains.len() > 1
+        && mains.iter().all(|t| t.duration_secs >= params.feature_secs)
+}
+
+/// Read a disc structure calls episodes as one film when its main titles speak the same
+/// dialogue.
+///
+/// Some DVDs carry decoy playlists to confuse copying: the film again, its scenes in a
+/// scrambled order. Super 8 has one at 103 min beside the 112 min film, both with 18
+/// chapters, which two feature-length titles within 20% of each other read as two
+/// episodes, and the disc was matched against a series. Their dialogue is the film's
+/// either way, where two episodes share almost none. The longest is kept as the
+/// feature, the title a film is matched by, and the others are set aside as extras.
+///
+/// `dialogue` holds the main titles' phrases by name. `None` unless every main title has
+/// enough dialogue to compare and each shares [`SAME_FILM_SHARE`] with the longest.
+pub fn one_film(
+    analysis: &DiscAnalysis,
+    params: AnalysisParams,
+    dialogue: &[(String, crate::transcript::Phrases)],
+) -> Option<DiscAnalysis> {
+    if !may_be_one_film(analysis, params) {
+        return None;
+    }
+    let phrases = |name: &str| {
+        dialogue
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p)
+            .filter(|p| p.is_usable())
+    };
+    let mut keep: Option<&AnalysedTitle> = None;
+    for t in analysis.main_titles() {
+        if keep.map(|k| t.duration_secs > k.duration_secs + 1.0).unwrap_or(true) {
+            keep = Some(t);
+        }
+    }
+    let keep = keep?;
+    let kept = phrases(&keep.name)?;
+    let mut shares = Vec::new();
+    for t in analysis.main_titles().filter(|t| !std::ptr::eq(*t, keep)) {
+        let share = phrases(&t.name)?.shared(kept);
+        if share < SAME_FILM_SHARE {
+            return None;
+        }
+        shares.push((t.name.clone(), share));
+    }
+
+    let short = |name: &str| {
+        std::path::Path::new(name)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.to_string())
+    };
+    let mut out = analysis.clone();
+    out.shape = DiscShape::Movie;
+    out.category = Some(MediaCategory::Movies);
+    out.confidence = Confidence::Strong;
+    for t in &mut out.titles {
+        if let Some((_, share)) = shares.iter().find(|(n, _)| *n == t.name) {
+            t.role = TitleRole::Extra;
+            t.why = format!(
+                "{:.0} min, but {:.0}% of its dialogue is {}'s: the film again, as another \
+                 cut or a decoy playlist of its scenes out of order",
+                t.duration_secs / 60.0,
+                share * 100.0,
+                short(&keep.name)
+            );
+        } else if t.name == keep.name {
+            t.role = TitleRole::Feature;
+        }
+    }
+    // Right after the line it answers, that the titles look like episodes.
+    let at = out
+        .evidence
+        .iter()
+        .position(|e| e.contains("consistent with episodes"))
+        .map(|i| i + 1)
+        .unwrap_or_else(|| out.evidence.len().saturating_sub(1));
+    out.evidence.insert(
+        at,
+        format!(
+            "but the {} main titles speak the same dialogue, at least {:.0}% shared where \
+             episodes share almost none — one film, not episodes; keeping the longest, {}",
+            shares.len() + 1,
+            shares.iter().map(|(_, s)| s).fold(1.0_f64, |a, &b| a.min(b)) * 100.0,
+            short(&keep.name)
+        ),
+    );
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,5 +960,64 @@ mod tests {
         let a = analyse(&beside_episodes, AnalysisParams::default());
         let mains: Vec<_> = a.main_titles().map(|t| t.name.as_str()).collect();
         assert_eq!(mains, vec!["e1.mkv", "e2.mkv"]);
+    }
+
+    /// Dialogue of `scenes` scenes of 60 words each, every word its own, so that each
+    /// scene's phrases are found nowhere else.
+    fn scenes(tag: &str, order: &[usize]) -> crate::transcript::Phrases {
+        let text: Vec<String> = order
+            .iter()
+            .flat_map(|s| (0..60).map(move |w| format!("{tag}{s}x{w}")))
+            .collect();
+        crate::transcript::Phrases::from_text(&text.join(" "))
+    }
+
+    /// Super 8 DVD: a decoy playlist of 103 min beside the 112 min film, both with 18
+    /// chapters, read as two episodes by structure. Its dialogue is the film's, in
+    /// another order, so the disc is a film and the longest title is the feature.
+    #[test]
+    fn a_decoy_playlist_of_the_film_is_one_film_not_two_episodes() {
+        let titles = vec![t("A17_t00.mkv", 103.4, 18), t("A1_t01.mkv", 111.8, 18), t("B2_t02.mkv", 16.4, 0)];
+        let params = AnalysisParams::default();
+        let a = analyse(&titles, params);
+        assert_eq!(a.shape, DiscShape::Series);
+        assert!(may_be_one_film(&a, params));
+
+        let film: Vec<usize> = (0..10).collect();
+        let decoy = [9, 3, 0, 7, 1, 8, 2, 6, 4];
+        let dialogue = vec![
+            ("A17_t00.mkv".to_string(), scenes("s", &decoy)),
+            ("A1_t01.mkv".to_string(), scenes("s", &film)),
+        ];
+        let one = one_film(&a, params, &dialogue).expect("one film");
+        assert_eq!(one.shape, DiscShape::Movie);
+        assert_eq!(one.category, Some(MediaCategory::Movies));
+        let mains: Vec<_> = one.main_titles().map(|t| (t.name.as_str(), t.role)).collect();
+        assert_eq!(mains, vec![("A1_t01.mkv", TitleRole::Feature)]);
+        let decoy = one.titles.iter().find(|t| t.name == "A17_t00.mkv").unwrap();
+        assert_eq!(decoy.role, TitleRole::Extra);
+        assert!(decoy.why.contains("A1_t01.mkv"), "{}", decoy.why);
+    }
+
+    /// Feature-length episodes of a series, ninety minutes each, speak different
+    /// dialogue and stay episodes; so do they when one has nothing to read.
+    #[test]
+    fn feature_length_episodes_with_their_own_dialogue_stay_episodes() {
+        let titles = vec![t("e1.mkv", 88.0, 8), t("e2.mkv", 89.0, 8), t("e3.mkv", 86.0, 8)];
+        let params = AnalysisParams::default();
+        let a = analyse(&titles, params);
+        assert!(may_be_one_film(&a, params));
+        let all: Vec<usize> = (0..6).collect();
+        let dialogue = vec![
+            ("e1.mkv".to_string(), scenes("a", &all)),
+            ("e2.mkv".to_string(), scenes("b", &all)),
+            ("e3.mkv".to_string(), scenes("c", &all)),
+        ];
+        assert!(one_film(&a, params, &dialogue).is_none());
+        assert!(one_film(&a, params, &dialogue[..2]).is_none());
+
+        // Episodes too short to be features are never read for it.
+        let half_hours = vec![t("e1.mkv", 22.0, 4), t("e2.mkv", 22.5, 4)];
+        assert!(!may_be_one_film(&analyse(&half_hours, params), params));
     }
 }
