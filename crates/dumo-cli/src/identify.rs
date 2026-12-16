@@ -1429,16 +1429,22 @@ fn analyse_video(
         let season = dumo_identify::matching::season_number_from_label(&label);
         return identify_by_reference(job, &analysis, &client, &query, season, cfg, apply, accept_inferred);
     }
+    // Episodes named by hand say what the disc is, whatever its shape: it is not a film
+    // to try first. A burned DVD holding five episodes as one 151 min title looks like a
+    // film, and its `--assign A1_t00.mkv=S01E01-E05` was ignored while it was matched
+    // as one, which found no film of the series' name.
     match analysis.category {
+        _ if !assign.is_empty() => {
+            if analysis.category == Some(video::MediaCategory::Movies) {
+                println!("  Episodes are assigned by hand, so the disc is matched as a series, not a film.");
+            }
+        }
         Some(video::MediaCategory::Movies) => {
             identify_movie(job, &analysis, &client, &query, cfg, apply, accept_inferred, false, movie)?;
             return Ok(());
         }
         None => {
-            // Episodes named by hand say what the disc is; it is not a film to try first.
-            if assign.is_empty()
-                && identify_movie(job, &analysis, &client, &query, cfg, apply, accept_inferred, true, movie)?
-            {
+            if identify_movie(job, &analysis, &client, &query, cfg, apply, accept_inferred, true, movie)? {
                 return Ok(());
             }
         }
