@@ -44,7 +44,12 @@ AccurateRip; a track that matches no other submitter's rip stops filing. A press
 hold the same audio a few samples from where other plants put it, and then no track
 matches at all; the offset between them is found from AccurateRip's per-track frame-450
 checksums, and the rip passes if every track matches at it, which the preview reports as
-`accurate (180) at +6`. The files are made from the rip as read. If several
+`accurate (180) at +6`. The files are made from the rip as read. A damaged disc can
+misread different tracks on different reads: rip it again, and `--take-track 3=<job>`
+reads track 3 from the other rip, which must have the same table of contents, so each
+track comes from a read that matched. Where no read of a track matches,
+`--accept-inaccurate` files it as read, tagged `ACCURATERIP` = `unverified: ...` so it
+can be found and replaced later; `run` never passes it. If several
 releases share the disc ID, it lists them and files nothing until you pick one with
 `--release <id>`. A disc MusicBrainz has no ID for, whose release it does have, can be
 named the same way: the release's medium is chosen by its tracks (the same number, each

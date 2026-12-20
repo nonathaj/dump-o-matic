@@ -74,6 +74,9 @@ pub fn run(args: RunArgs) -> Result<()> {
         // Likewise never chosen for you: an audio disc ID shared by several releases
         // stops here until a person picks one.
         release: None,
+        // Nor is a damaged disc filed for you, or patched from another rip.
+        take_tracks: Vec::new(),
+        accept_inaccurate: false,
         assign: Vec::new(),
         as_show: None,
         keep_languages: Vec::new(),

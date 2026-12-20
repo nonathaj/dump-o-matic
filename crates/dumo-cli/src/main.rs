@@ -335,6 +335,21 @@ enum Command {
         /// a judgement, not a match, so filing it needs --apply --accept-inferred.
         #[arg(long)]
         release: Option<String>,
+        /// Read an audio CD's track from another rip of the same disc: `3=20261219-232535`
+        /// takes track 3 from the job whose id contains that fragment.
+        ///
+        /// For a disc that misreads in different places on different reads: where one rip
+        /// matched AccurateRip on a track the other did not, that rip supplies it. The
+        /// other rip must have the same table of contents. Repeatable.
+        #[arg(long = "take-track", value_name = "TRACK=JOB")]
+        take_track: Vec<String>,
+        /// File an audio CD though some of its tracks match no AccurateRip pressing.
+        ///
+        /// For a damaged disc that no read gets right: each track that did not match is
+        /// filed as read and tagged ACCURATERIP = "unverified: ...", so it can be found
+        /// and replaced if a better copy turns up. `run` never passes it.
+        #[arg(long)]
+        accept_inaccurate: bool,
         /// File a title as a given episode: `B3_t01.mkv=S02E04`, or on a bonus disc a
         /// special, `B3_t01.mkv=S00E14`; or `B3_t07.mkv=extra` to leave out a title that
         /// is not an episode at all. A title that holds several episodes in a row takes
@@ -712,6 +727,8 @@ fn main() -> Result<()> {
             set,
             accept_inferred,
             release,
+            take_track,
+            accept_inaccurate,
             assign,
             as_show,
             keep_languages,
@@ -734,6 +751,8 @@ fn main() -> Result<()> {
                 set,
                 accept_inferred,
                 release,
+                take_tracks: take_track,
+                accept_inaccurate,
                 assign,
                 as_show,
                 keep_languages,

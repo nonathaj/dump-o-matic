@@ -167,6 +167,80 @@ fn track_bins(job: &Job, job_dir: &Path) -> Vec<PathBuf> {
 /// two; another edition's tracks are generally further off.
 const HAND_NAMED_TOLERANCE_MS: u64 = 5_000;
 
+/// What the operator has said about an audio CD's rip, beyond which release it is.
+#[derive(Default)]
+pub struct AudioOptions {
+    /// `TRACK=JOB`: read this track from another rip of the same disc, one that read
+    /// it right where this one did not.
+    pub take_tracks: Vec<String>,
+    /// File though some tracks match no AccurateRip pressing, tagging each of those
+    /// tracks as unverified: for a damaged disc no read gets right.
+    pub accept_inaccurate: bool,
+}
+
+/// The tag a track that matched no AccurateRip pressing is filed with, so it can be
+/// found again if a better copy of the disc turns up.
+pub const UNVERIFIED_TAG: &str = "ACCURATERIP";
+const UNVERIFIED_VALUE: &str = "unverified: no read of this track matched AccurateRip";
+
+/// `3=20261219-232535` → track 3, from the job whose id contains that fragment.
+fn parse_take(spec: &str) -> Result<(usize, &str)> {
+    let Some((n, job)) = spec.split_once('=') else {
+        bail!("--take-track {spec:?}: expected TRACK=JOB, e.g. 3=20261219-232535");
+    };
+    let n: usize = n
+        .trim()
+        .parse()
+        .with_context(|| format!("--take-track {spec:?}: {n:?} is not a track number"))?;
+    let job = job.trim();
+    if n == 0 || job.is_empty() {
+        bail!("--take-track {spec:?}: expected TRACK=JOB, e.g. 3=20261219-232535");
+    }
+    Ok((n, job))
+}
+
+/// Another rip of this disc, to take a track from: the one job matching `fragment`,
+/// with the same table of contents and a dump of the same length.
+fn open_other_rip(
+    cfg: &Config,
+    fragment: &str,
+    this: &Job,
+    toc: &dumo_core::disc::TocInfo,
+) -> Result<(String, audio::Program)> {
+    let dirs: Vec<PathBuf> = std::fs::read_dir(cfg.staging.jobs_dir())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .map(|n| {
+                        let n = n.to_string_lossy();
+                        n.contains(fragment) && n != this.id.as_str()
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    let dir = match dirs.as_slice() {
+        [d] => d,
+        [] => bail!("--take-track: no other job matches {fragment:?}"),
+        _ => bail!("--take-track: {} jobs match {fragment:?}; give more of the id", dirs.len()),
+    };
+    let other = Job::load(dir)?;
+    let same = other.probe.as_ref().and_then(|p| p.toc.as_ref()).is_some_and(|t| {
+        t.musicbrainz_discid == toc.musicbrainz_discid
+            && t.leadout_lba == toc.leadout_lba
+            && t.tracks.iter().map(|t| t.start_lba).eq(toc.tracks.iter().map(|t| t.start_lba))
+    });
+    if !same {
+        bail!("--take-track: job {} is not a rip of this disc (its table of contents differs)", other.id);
+    }
+    let program = audio::Program::open(&track_bins(&other, dir)).context("opening the other rip")?;
+    if program.len() != u64::from(toc.leadout_lba) * audio::SECTOR_BYTES {
+        bail!("--take-track: job {}'s dump is not the length its table of contents says", other.id);
+    }
+    Ok((other.id, program))
+}
+
 pub fn identify_audio(
     job: &mut Job,
     job_dir: &Path,
@@ -174,6 +248,7 @@ pub fn identify_audio(
     apply: bool,
     accept_inferred: bool,
     release_choice: Option<&str>,
+    opts: &AudioOptions,
 ) -> Result<()> {
     let Some(toc) = job.probe.as_ref().and_then(|p| p.toc.clone()) else {
         bail!("job has no table of contents recorded; it cannot be identified");
@@ -323,6 +398,24 @@ pub fn identify_audio(
     let starts: Vec<u32> = audio_tracks.iter().map(|t| t.start_lba).collect();
     let ranges = audio::track_ranges(&starts, toc.leadout_lba);
 
+    // Tracks read from another rip of the disc. Each covers the track as AccurateRip
+    // cuts it, from its start to the next one's, so the other rip must lay the disc
+    // out identically, which `open_other_rip` checks.
+    let mut taken: Vec<Option<(String, audio::Program)>> = (0..ranges.len()).map(|_| None).collect();
+    for spec in &opts.take_tracks {
+        let (n, fragment) = parse_take(spec)?;
+        if n > ranges.len() {
+            bail!("--take-track {spec:?}: the disc has {} tracks", ranges.len());
+        }
+        if taken[n - 1].is_some() {
+            bail!("--take-track: track {n} is taken twice");
+        }
+        let (id, other) = open_other_rip(cfg, fragment, job, &toc)?;
+        println!("  Track {n} is read from job {id}, another rip of this disc");
+        taken[n - 1] = Some((id, other));
+    }
+    let program_for = |i: usize| taken[i].as_ref().map(|(_, p)| p).unwrap_or(&program);
+
     let cddb = toc
         .freedb_discid
         .as_deref()
@@ -349,7 +442,7 @@ pub fn identify_audio(
             .iter()
             .enumerate()
             .map(|(i, (start, len))| {
-                let pcm = read_shifted(&program, *start, *len, shift)?;
+                let pcm = read_shifted(program_for(i), *start, *len, shift)?;
                 let (v1, v2) = accuraterip::checksums(&pcm, i == 0, i == last);
                 Ok(accuraterip::verify_track(&entries, i, v1, v2))
             })
@@ -392,12 +485,14 @@ pub fn identify_audio(
             },
             Some(TrackResult::Mismatch) => "NOT ACCURATE".to_string(),
         };
+        let from = taken[i].as_ref().map(|(id, _)| format!(", from {id}")).unwrap_or_default();
         println!(
-            "  {:>2}. {:<44} {:>5}  {}",
+            "  {:>2}. {:<44} {:>5}  {}{}",
             track.position,
             truncate(&format!("{} - {}", track.artist.name, track.title), 44),
             fmt_len(*len),
-            verdict
+            verdict,
+            from
         );
     }
 
@@ -411,13 +506,25 @@ pub fn identify_audio(
         println!("    ... {} more", medium.tracks.len() - 3);
     }
 
-    if mismatches > 0 {
+    if mismatches > 0 && !opts.accept_inaccurate {
         println!();
         println!(
             "  {mismatches} track(s) did not match AccurateRip. The rip is suspect (or the \
              drive read offset is wrong), so nothing was filed."
         );
+        println!(
+            "  Another rip that read a track right can supply it with --take-track N=JOB. For \
+             a disc no read gets right, --accept-inaccurate files the tracks as read, each \
+             one that did not match tagged {UNVERIFIED_TAG}."
+        );
         return Ok(());
+    }
+    if mismatches > 0 {
+        println!();
+        println!(
+            "  {mismatches} track(s) did not match AccurateRip; --accept-inaccurate files them \
+             as read, tagged {UNVERIFIED_TAG} = \"{UNVERIFIED_VALUE}\"."
+        );
     }
 
     // The AccurateRip check above vouches for the rip, not for which release this is.
@@ -427,8 +534,9 @@ pub fn identify_audio(
     println!("  Confidence: {confidence}");
     if !apply {
         println!(
-            "  Nothing was filed. Re-run with --apply{} to encode and file it.",
-            if named_by_hand.is_some() { " --accept-inferred" } else { "" }
+            "  Nothing was filed. Re-run with --apply{}{} to encode and file it.",
+            if named_by_hand.is_some() { " --accept-inferred" } else { "" },
+            if mismatches > 0 { " --accept-inaccurate" } else { "" }
         );
         return Ok(());
     }
@@ -454,16 +562,20 @@ pub fn identify_audio(
     println!();
     println!("  Encoding with {encoder}, -V 2 ...");
     let mut files = Vec::new();
-    for (track, (start, len)) in medium.tracks.iter().zip(&ranges) {
-        let pcm = program.read_range(*start, *len)?;
+    for (i, (track, (start, len))) in medium.tracks.iter().zip(&ranges).enumerate() {
+        let pcm = program_for(i).read_range(*start, *len)?;
         let wav = work.join(format!("{:02}.wav", track.position));
         let mp3 = work.join(format!("{:02}.mp3", track.position));
         audio::write_wav(&wav, &pcm)?;
         audio::encode_mp3_v2(&wav, &mp3)?;
         let encoded = std::fs::read(&mp3)?;
+        let mut track_frames = frames(release, medium, track, &encoder);
+        if matches!(verdicts.get(i), Some(TrackResult::Mismatch)) {
+            track_frames.push(id3::Frame::UserText(UNVERIFIED_TAG.into(), UNVERIFIED_VALUE.into()));
+        }
         let tagged = id3::tag_mp3(
             &encoded,
-            &frames(release, medium, track, &encoder),
+            &track_frames,
             &id3::V1 {
                 title: track.title.clone(),
                 artist: track.artist.name.clone(),
@@ -479,7 +591,8 @@ pub fn identify_audio(
             .with_context(|| format!("writing {}", dest.display()))?;
         std::fs::remove_file(&wav)?;
         std::fs::remove_file(&mp3)?;
-        println!("    {name} ... filed");
+        let unverified = matches!(verdicts.get(i), Some(TrackResult::Mismatch));
+        println!("    {name} ... filed{}", if unverified { " (unverified)" } else { "" });
         files.push(ReadyFile {
             path: ready_rel.join(&name).to_string_lossy().to_string(),
             bytes: tagged.len() as u64,
@@ -493,13 +606,28 @@ pub fn identify_audio(
         title: format!("{} - {}", release.artist.name, release.title),
         platform: "Audio CD".into(),
         platform_slug: CATEGORY.into(),
-        matched_on: if named_by_hand.is_some() {
-            format!("release {} named by hand, matched on track lengths", release.id)
-        } else {
-            format!("MusicBrainz disc ID {disc_id} (release {})", release.id)
-        },
+        matched_on: format!(
+            "{}{}",
+            if named_by_hand.is_some() {
+                format!("release {} named by hand, matched on track lengths", release.id)
+            } else {
+                format!("MusicBrainz disc ID {disc_id} (release {})", release.id)
+            },
+            if mismatches > 0 {
+                format!("; {mismatches} track(s) matched no AccurateRip pressing and were filed unverified")
+            } else {
+                String::new()
+            }
+        ),
         confidence,
-        source: "redumper .bin/.cue".into(),
+        source: format!(
+            "redumper .bin/.cue{}",
+            taken
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.as_ref().map(|(id, _)| format!("; track {} from job {id}", i + 1)))
+                .collect::<String>()
+        ),
         files,
         superseded: Vec::new(),
         trimmed: Vec::new(),
@@ -515,6 +643,11 @@ pub fn identify_audio(
     println!("  Filed {} track(s) under ready/{CATEGORY}/{dir}/", medium.tracks.len());
     println!("  job stage: identified");
     println!("  the lossless .bin/.cue dump stays in the job directory as provenance");
+    for (i, t) in taken.iter().enumerate() {
+        if let Some((id, _)) = t {
+            println!("  track {}'s lossless read is in job {id}; keep that job to keep it", i + 1);
+        }
+    }
     Ok(())
 }
 
@@ -614,6 +747,16 @@ mod tests {
     }
 
     /// Real folder names from the library this naming was copied from.
+    #[test]
+    fn a_take_names_a_track_and_a_job() {
+        assert_eq!(parse_take("3=20261219-232535").unwrap(), (3, "20261219-232535"));
+        assert_eq!(parse_take(" 12 = 4792 ").unwrap(), (12, "4792"));
+        assert!(parse_take("3").is_err());
+        assert!(parse_take("0=4792").is_err());
+        assert!(parse_take("x=4792").is_err());
+        assert!(parse_take("3=").is_err());
+    }
+
     #[test]
     fn album_folders_match_the_existing_library() {
         assert_eq!(album_dir(&release("AC/DC", "Back in Black", "1980-07-25")), "AC_DC - 1980 - Back in Black");

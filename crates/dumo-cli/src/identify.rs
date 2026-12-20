@@ -32,6 +32,11 @@ pub struct IdentifyArgs {
     pub accept_inferred: bool,
     /// For an audio CD whose disc ID several MusicBrainz releases share: which one.
     pub release: Option<String>,
+    /// `TRACK=JOB`: read an audio CD's track from another rip of the same disc.
+    pub take_tracks: Vec<String>,
+    /// File an audio CD though some tracks match no AccurateRip pressing, tagging them.
+    /// Like `accept_inferred`, asked for by name and never set by `run`.
+    pub accept_inaccurate: bool,
     /// Hand-confirmed `TITLE=S00Enn` pairings for a bonus disc.
     pub assign: Vec<String>,
     /// File the episodes as a show of their own, under this name.
@@ -241,6 +246,10 @@ pub fn run(args: IdentifyArgs) -> Result<()> {
             &args.assign,
             args.specials,
             &movie,
+            &crate::music::AudioOptions {
+                take_tracks: args.take_tracks.clone(),
+                accept_inaccurate: args.accept_inaccurate,
+            },
         )?;
         println!();
     }
@@ -276,6 +285,7 @@ fn identify_job(
     assign: &[String],
     specials: bool,
     movie: &MovieOptions,
+    audio: &crate::music::AudioOptions,
 ) -> Result<()> {
     let mut job = Job::load(job_dir)?;
     println!("Job {} ({})", job.id, job.stage);
@@ -321,7 +331,15 @@ fn identify_job(
         );
     }
     if kind == MediaKind::AudioCd {
-        return crate::music::identify_audio(&mut job, job_dir, cfg, apply, accept_inferred, release);
+        return crate::music::identify_audio(
+            &mut job,
+            job_dir,
+            cfg,
+            apply,
+            accept_inferred,
+            release,
+            audio,
+        );
     }
     if !matches!(kind, MediaKind::GameDisc | MediaKind::Data) {
         println!("  {kind} — no identification path for this media type yet.");
