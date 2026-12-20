@@ -48,7 +48,46 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout_secs: u32) -> Result<S
 
 /// Perform a GET and return the raw response body, for binary formats.
 pub fn get_bytes(url: &str, headers: &[(&str, String)], timeout_secs: u32) -> Result<Vec<u8>> {
-    request(url, headers, None, timeout_secs)
+    with_retries(GET_ATTEMPTS, std::thread::sleep, || {
+        request(url, headers, None, timeout_secs)
+    })
+}
+
+/// Attempts at a GET before a passing failure is reported. The retrying is done here,
+/// not by curl's own `retry`: curl writes every attempt's body to stdout, so a request
+/// MusicBrainz turned away for coming too soon came back as its error reply with the
+/// real answer glued on behind it, which parsed as neither.
+const GET_ATTEMPTS: u32 = 3;
+
+/// A failure that may well not happen again: the connection, a rate limit, or a server
+/// that is briefly down. A 404 or a 401 is an answer, and is not asked again.
+fn is_passing(e: &HttpError) -> bool {
+    match e {
+        HttpError::Failed { .. } => true,
+        HttpError::Status { status, .. } => matches!(status, 0 | 429 | 500 | 502 | 503 | 504),
+        HttpError::NotInstalled | HttpError::Io(_) => false,
+    }
+}
+
+/// Run `f` up to `attempts` times while it fails in a passing way, waiting 1 s, then
+/// 2 s, and so on between tries.
+fn with_retries<T>(
+    attempts: u32,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut f: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut wait = std::time::Duration::from_secs(1);
+    let mut attempt = 1;
+    loop {
+        match f() {
+            Err(e) if attempt < attempts && is_passing(&e) => {
+                sleep(wait);
+                wait *= 2;
+                attempt += 1;
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Perform a POST of a JSON body and return the response body as text.
@@ -107,11 +146,9 @@ fn request(
         cfg.push_str("write-out = \"\\n%{http_code}\"\n");
         cfg.push_str(&format!("max-time = {timeout_secs}\n"));
         cfg.push_str("location\n");
-        // A POST is not retried: a download request that reached the server once has
-        // already been counted against the day's quota.
-        if body.is_none() {
-            cfg.push_str("retry = 2\n");
-        }
+        // No `retry` here: see `GET_ATTEMPTS`. A POST is not retried at all, since a
+        // download request that reached the server once has already been counted against
+        // the day's quota.
         stdin.write_all(cfg.as_bytes())?;
     }
 
@@ -178,6 +215,54 @@ mod tests {
     fn newlines_in_values_stay_contained() {
         let q = quote("token\nproxy = http://evil");
         assert!(q.starts_with('"') && q.ends_with('"'));
+    }
+
+    fn status(status: u16) -> HttpError {
+        HttpError::Status {
+            url: "u".into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_asked_again_and_its_answer_kept() {
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let r = with_retries(3, |d| waits.push(d.as_secs()), || {
+            calls += 1;
+            if calls == 1 {
+                Err(status(503))
+            } else {
+                Ok("answer")
+            }
+        });
+        assert_eq!(r.unwrap(), "answer");
+        assert_eq!(calls, 2);
+        assert_eq!(waits, vec![1]);
+    }
+
+    #[test]
+    fn a_passing_failure_is_reported_once_the_attempts_run_out() {
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let r: Result<()> = with_retries(3, |d| waits.push(d.as_secs()), || {
+            calls += 1;
+            Err(status(429))
+        });
+        assert!(matches!(r, Err(HttpError::Status { status: 429, .. })));
+        assert_eq!(calls, 3);
+        assert_eq!(waits, vec![1, 2]);
+    }
+
+    #[test]
+    fn an_answer_like_not_found_is_not_asked_again() {
+        let mut calls = 0;
+        let r: Result<()> = with_retries(3, |_| panic!("no wait"), || {
+            calls += 1;
+            Err(status(404))
+        });
+        assert!(matches!(r, Err(HttpError::Status { status: 404, .. })));
+        assert_eq!(calls, 1);
     }
 
     #[test]
