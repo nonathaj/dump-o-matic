@@ -281,9 +281,12 @@ fn parse_credit(v: &serde_json::Value) -> Credit {
     c
 }
 
-/// Picard's artist-name translation: the primary alias in the target locale, else any
-/// alias in it, else — for a name not in Latin script — the sort name turned back
-/// round ("Sawano, Hiroyuki" -> "Hiroyuki Sawano"). Returns (name, sort name).
+/// Picard's artist-name translation: the primary alias in the target locale; else, for a
+/// name not in Latin script, any other alias in it, then the sort name turned back round
+/// ("Sawano, Hiroyuki" -> "Hiroyuki Sawano"). A name already in Latin script keeps the
+/// credit unless an alias is primary: Beck's legal name "Beck David Hansen" is an English
+/// alias, but not what he is credited as. A legal name is never taken. Returns (name,
+/// sort name).
 fn translate_artist(artist: &serde_json::Value, credited: &str) -> (String, String) {
     let sort = s(&artist["sort-name"]).unwrap_or_else(|| credited.to_string());
     let aliases: Vec<&serde_json::Value> = artist["aliases"]
@@ -291,13 +294,14 @@ fn translate_artist(artist: &serde_json::Value, credited: &str) -> (String, Stri
         .map(|a| {
             a.iter()
                 .filter(|x| x["locale"].as_str() == Some(ARTIST_LOCALE))
+                .filter(|x| x["type"].as_str() != Some("Legal name"))
                 .collect()
         })
         .unwrap_or_default();
     let alias = aliases
         .iter()
         .find(|a| a["primary"].as_bool() == Some(true))
-        .or_else(|| aliases.first());
+        .or_else(|| aliases.first().filter(|_| !is_latin(credited)));
     if let Some(a) = alias {
         let name = s(&a["name"]).unwrap_or_else(|| credited.to_string());
         let alias_sort = s(&a["sort-name"]).unwrap_or(sort);
@@ -444,6 +448,36 @@ mod tests {
         assert_eq!(translate_artist(&artist, "澤野弘之").0, "Hiroyuki Sawano");
         let latin = serde_json::json!({"name": "AC/DC", "sort-name": "AC/DC"});
         assert_eq!(translate_artist(&latin, "AC/DC").0, "AC/DC");
+    }
+
+    /// Beck's English aliases are his legal names, none primary; he stays "Beck".
+    #[test]
+    fn a_latin_name_is_not_swapped_for_a_legal_name_or_a_secondary_alias() {
+        let beck = serde_json::json!({"name": "Beck", "sort-name": "Beck", "aliases": [
+            {"name": "Beck David Hansen", "sort-name": "Hansen, Beck David", "locale": "en",
+             "primary": false, "type": "Legal name"},
+            {"name": "Beck Hansen", "sort-name": "Hansen, Beck", "locale": "en",
+             "primary": false, "type": null},
+            {"name": "Mr. Hansen", "sort-name": "Mr. Hansen", "locale": null,
+             "primary": null, "type": "Artist name"}
+        ]});
+        assert_eq!(translate_artist(&beck, "Beck"), ("Beck".into(), "Beck".into()));
+        let primary = serde_json::json!({"name": "Prince", "sort-name": "Prince", "aliases": [
+            {"name": "Prince Rogers Nelson", "sort-name": "Nelson, Prince Rogers",
+             "locale": "en", "primary": true, "type": "Legal name"},
+            {"name": "The Artist", "sort-name": "Artist, The", "locale": "en",
+             "primary": true, "type": "Artist name"}
+        ]});
+        assert_eq!(translate_artist(&primary, "Prince").0, "The Artist");
+    }
+
+    #[test]
+    fn a_non_latin_name_takes_a_secondary_alias_in_the_locale() {
+        let a = serde_json::json!({"name": "澤野弘之", "sort-name": "Sawano, Hiroyuki", "aliases": [
+            {"name": "Hiroyuki Sawano", "sort-name": "Sawano, Hiroyuki", "locale": "en",
+             "primary": false, "type": "Artist name"}
+        ]});
+        assert_eq!(translate_artist(&a, "澤野弘之").0, "Hiroyuki Sawano");
     }
 
     #[test]

@@ -47,7 +47,9 @@ named the same way: the release's medium is chosen by its tracks (the same numbe
 within five seconds of the disc's), and since track lengths suggest a pressing rather than
 prove it, that is filed only with `--apply --accept-inferred`. With `--apply`, each track is encoded with LAME `-V 2` and tagged as
 MusicBrainz Picard would (ID3v2.4, MusicBrainz IDs, artist names translated to English,
-titles in their own script):
+titles in their own script). An artist credited in Latin script keeps the credit unless
+MusicBrainz marks an English alias primary, and a legal name is never used, so Beck stays
+Beck rather than Beck David Hansen:
 
 ```
 music/Hiroyuki Sawano - 2014 - アルドノア・ゼロ オリジナル・サウンドトラック/
