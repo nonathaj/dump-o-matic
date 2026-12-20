@@ -343,21 +343,54 @@ pub fn identify_audio(
         println!("{} pressing(s) on record", entries.len());
     }
 
-    let mut mismatches = 0;
-    println!();
-    for (i, (track, (start, len))) in medium.tracks.iter().zip(&ranges).enumerate() {
-        let pcm = program.read_range(*start, *len)?;
-        let (v1, v2) = accuraterip::checksums(&pcm, i == 0, i + 1 == ranges.len());
-        let verdict = if entries.is_empty() {
-            "—".to_string()
-        } else {
-            match accuraterip::verify_track(&entries, i, v1, v2) {
-                TrackResult::Accurate { confidence } => format!("accurate ({confidence})"),
-                TrackResult::Mismatch => {
-                    mismatches += 1;
-                    "NOT ACCURATE".to_string()
-                }
+    let last = ranges.len().saturating_sub(1);
+    let verdicts_at = |shift: i64| -> Result<Vec<TrackResult>> {
+        ranges
+            .iter()
+            .enumerate()
+            .map(|(i, (start, len))| {
+                let pcm = read_shifted(&program, *start, *len, shift)?;
+                let (v1, v2) = accuraterip::checksums(&pcm, i == 0, i == last);
+                Ok(accuraterip::verify_track(&entries, i, v1, v2))
+            })
+            .collect()
+    };
+    let accurate = |r: &TrackResult| matches!(r, TrackResult::Accurate { .. });
+    let mut verdicts = if entries.is_empty() { Vec::new() } else { verdicts_at(0)? };
+    // Nothing matching at all, where the disc is on record, is how a pressing whose audio
+    // sits a few samples from the submitted ones looks. Find that offset from the
+    // pressings' frame-450 checksums and accept it only if every track then matches.
+    // Some tracks matching and some not is a misread, and is not looked into further.
+    let mut pressing_offset = None;
+    if !verdicts.is_empty() && !verdicts.iter().any(accurate) {
+        for shift in pressing_offset_candidates(&program, &ranges, &entries)? {
+            let shifted = verdicts_at(shift)?;
+            if shifted.iter().all(accurate) {
+                verdicts = shifted;
+                pressing_offset = Some(shift);
+                break;
             }
+        }
+    }
+    let mismatches = verdicts.iter().filter(|r| !accurate(r)).count();
+    if let Some(shift) = pressing_offset {
+        println!(
+            "  Every track matches once shifted {shift:+} samples: this pressing's audio sits \
+             {} samples from the one on record, as pressings from different plants do. The \
+             audio is the same; it is filed as read.",
+            shift.abs()
+        );
+    }
+
+    println!();
+    for (i, (track, (_, len))) in medium.tracks.iter().zip(&ranges).enumerate() {
+        let verdict = match verdicts.get(i) {
+            None => "—".to_string(),
+            Some(TrackResult::Accurate { confidence }) => match pressing_offset {
+                Some(shift) => format!("accurate ({confidence}) at {shift:+}"),
+                None => format!("accurate ({confidence})"),
+            },
+            Some(TrackResult::Mismatch) => "NOT ACCURATE".to_string(),
         };
         println!(
             "  {:>2}. {:<44} {:>5}  {}",
@@ -483,6 +516,54 @@ pub fn identify_audio(
     println!("  job stage: identified");
     println!("  the lossless .bin/.cue dump stays in the job directory as provenance");
     Ok(())
+}
+
+/// `len` bytes of the program from `start`, taken `shift` samples later (earlier when
+/// negative). What falls outside the dump reads as silence, as AccurateRip takes it.
+fn read_shifted(
+    program: &audio::Program,
+    start: u64,
+    len: u64,
+    shift: i64,
+) -> std::io::Result<Vec<u8>> {
+    let from = start as i64 + shift * 4;
+    let lo = from.max(0);
+    let hi = (from + len as i64).min(program.len() as i64);
+    let mut out = vec![0u8; ((lo - from).max(0) as usize).min(len as usize)];
+    if hi > lo {
+        out.extend(program.read_range(lo as u64, (hi - lo) as u64)?);
+    }
+    out.resize(len as usize, 0);
+    Ok(out)
+}
+
+/// The pressing offsets worth checking the whole rip at, nearest first: those at which
+/// the frame-450 sector of any of the first three tracks long enough to slide it lines
+/// up with a pressing on record.
+fn pressing_offset_candidates(
+    program: &audio::Program,
+    ranges: &[(u64, u64)],
+    entries: &[accuraterip::Entry],
+) -> std::io::Result<Vec<i64>> {
+    let sector = 588u64 * 4;
+    let span = accuraterip::MAX_PRESSING_OFFSET as u64 * 4;
+    let mut found: Vec<i64> = Vec::new();
+    let long_enough = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, len))| *len >= (accuraterip::OFFSET_FRAME + 1) * sector + span)
+        .take(3);
+    for (i, (start, _)) in long_enough {
+        let at = start + accuraterip::OFFSET_FRAME * sector;
+        let window = read_shifted(program, at - span, sector + 2 * span, 0)?;
+        for shift in accuraterip::pressing_offsets(entries, i, &window) {
+            if !found.contains(&shift) {
+                found.push(shift);
+            }
+        }
+    }
+    found.sort_by_key(|s| (s.abs(), *s));
+    Ok(found)
 }
 
 fn fmt_len(bytes: u64) -> String {

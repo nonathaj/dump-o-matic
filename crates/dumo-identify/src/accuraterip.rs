@@ -9,6 +9,12 @@
 //! weighted sum of its samples (v1, and v2 which keeps the 64-bit product's high half).
 //! The first 5 sectors of track 1 and last 5 of the final track are excluded, because
 //! drives differ in whether they can read that close to the lead-in and lead-out.
+//!
+//! Pressings of one disc can differ in where the audio sits, by a few samples: the
+//! plant's write offset. A pressing nobody has submitted then matches nothing at all,
+//! though its audio is the same. Each submission also carries the checksum of one sector
+//! (frame 450) of every track, so that offset can be found by sliding that sector until
+//! it matches; the whole rip is then checked again at that offset.
 
 use crate::http;
 
@@ -64,7 +70,17 @@ impl DiscIds {
 pub struct Entry {
     /// Per track: (confidence, checksum).
     pub tracks: Vec<(u8, u32)>,
+    /// Per track: the checksum of its sector 450 alone, for finding a pressing offset.
+    /// Zero where the submitter sent none.
+    pub frame450: Vec<u32>,
 }
+
+/// The sector, counted from a track's start, whose checksum finds a pressing's offset.
+pub const OFFSET_FRAME: u64 = 450;
+
+/// How far apart two pressings' audio may be, in samples, when looking for the offset
+/// between them: ten sectors either way, which covers plants' write offsets.
+pub const MAX_PRESSING_OFFSET: i64 = 10 * SAMPLES_PER_SECTOR as i64;
 
 /// Fetch the database record. A disc nobody has submitted is an empty list.
 pub fn lookup(ids: &DiscIds) -> Result<Vec<Entry>, http::HttpError> {
@@ -76,8 +92,8 @@ pub fn lookup(ids: &DiscIds) -> Result<Vec<Entry>, http::HttpError> {
 }
 
 /// Parse a `dBAR` file: repeated blocks of a 13-byte header (track count, the three
-/// IDs) followed by 9 bytes per track (confidence, CRC, and a CRC of an offset-finding
-/// frame we do not use). Blocks for a different disc are skipped.
+/// IDs) followed by 9 bytes per track (confidence, CRC, and the CRC of the track's
+/// offset-finding frame). Blocks for a different disc are skipped.
 pub fn parse(b: &[u8], ids: &DiscIds) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut o = 0usize;
@@ -95,9 +111,10 @@ pub fn parse(b: &[u8], ids: &DiscIds) -> Vec<Entry> {
             break;
         }
         let tracks = (0..n).map(|t| (b[o + t * 9], u32_at(o + t * 9 + 1))).collect();
+        let frame450 = (0..n).map(|t| u32_at(o + t * 9 + 5)).collect();
         o += n * 9;
         if header == *ids {
-            out.push(Entry { tracks });
+            out.push(Entry { tracks, frame450 });
         }
     }
     out
@@ -127,6 +144,46 @@ pub fn checksums(pcm: &[u8], is_first: bool, is_last: bool) -> (u32, u32) {
             .wrapping_add((product >> 32) as u32);
     }
     (v1, v2)
+}
+
+/// The checksum of one sector, as AccurateRip records a track's frame 450: each of its
+/// 588 samples weighted by its position within the sector.
+pub fn frame_checksum(sector: &[u8]) -> u32 {
+    sector
+        .chunks_exact(4)
+        .enumerate()
+        .fold(0u32, |acc, (i, s)| {
+            let sample = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            acc.wrapping_add(sample.wrapping_mul(i as u32 + 1))
+        })
+}
+
+/// The pressing offsets, in samples, at which this rip's track `index` lines up with a
+/// pressing on record, nearest first and never zero. `window` is the track's audio
+/// from `MAX_PRESSING_OFFSET` samples before its sector 450 to as many after that
+/// sector's end, so the sector can be slid that far either way.
+///
+/// An offset of +6 means the audio on record is found 6 samples later in this rip.
+pub fn pressing_offsets(entries: &[Entry], index: usize, window: &[u8]) -> Vec<i64> {
+    let wanted: Vec<u32> = entries
+        .iter()
+        .filter_map(|e| e.frame450.get(index).copied())
+        .filter(|&c| c != 0)
+        .collect();
+    let sector = (SAMPLES_PER_SECTOR * 4) as usize;
+    let span = MAX_PRESSING_OFFSET;
+    if wanted.is_empty() || window.len() < sector + (2 * span as usize) * 4 {
+        return Vec::new();
+    }
+    let mut found: Vec<i64> = (-span..=span)
+        .filter(|&shift| shift != 0)
+        .filter(|&shift| {
+            let at = ((span + shift) * 4) as usize;
+            wanted.contains(&frame_checksum(&window[at..at + sector]))
+        })
+        .collect();
+    found.sort_by_key(|s| (s.abs(), *s));
+    found
 }
 
 /// How one track fared against the database.
@@ -180,14 +237,18 @@ mod tests {
     }
 
     fn record(ids: &DiscIds, tracks: &[(u8, u32)]) -> Vec<u8> {
+        record_with_frames(ids, tracks, &vec![0; tracks.len()])
+    }
+
+    fn record_with_frames(ids: &DiscIds, tracks: &[(u8, u32)], frames: &[u32]) -> Vec<u8> {
         let mut b = vec![ids.track_count];
         for v in [ids.id1, ids.id2, ids.cddb] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        for (conf, crc) in tracks {
+        for ((conf, crc), frame) in tracks.iter().zip(frames) {
             b.push(*conf);
             b.extend_from_slice(&crc.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&frame.to_le_bytes());
         }
         b
     }
@@ -204,6 +265,46 @@ mod tests {
         assert_eq!(e[0].tracks, vec![(5, 0xaa), (4, 0xbb)]);
         assert_eq!(verify_track(&e, 1, 0xbb, 0), TrackResult::Accurate { confidence: 4 });
         assert_eq!(verify_track(&e, 1, 0x00, 0x01), TrackResult::Mismatch);
+    }
+
+    #[test]
+    fn parses_each_tracks_offset_finding_checksum() {
+        let ids = DiscIds { track_count: 2, id1: 1, id2: 2, cddb: 3 };
+        let b = record_with_frames(&ids, &[(5, 0xaa), (4, 0xbb)], &[0x11, 0x22]);
+        assert_eq!(parse(&b, &ids)[0].frame450, vec![0x11, 0x22]);
+    }
+
+    /// Distinct samples, so a sector's checksum differs at every position.
+    fn noise(n: usize) -> Vec<u8> {
+        (0..n as u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn finds_the_offset_between_this_pressing_and_one_on_record() {
+        let span = MAX_PRESSING_OFFSET as usize;
+        let sector = SAMPLES_PER_SECTOR as usize;
+        let window = noise(sector + 2 * span);
+        // The pressing on record has, as its frame 450, what sits 6 samples later here.
+        let at = (span + 6) * 4;
+        let theirs = frame_checksum(&window[at..at + sector * 4]);
+        let entries = vec![
+            Entry { tracks: vec![(9, 1)], frame450: vec![theirs] },
+            Entry { tracks: vec![(2, 2)], frame450: vec![0] },
+        ];
+        assert_eq!(pressing_offsets(&entries, 0, &window), vec![6]);
+        // A window too short to slide the full span finds nothing rather than panicking.
+        assert!(pressing_offsets(&entries, 0, &window[..sector * 4]).is_empty());
+        // No offset at all is not reported: a match there is the ordinary check's.
+        let here = frame_checksum(&window[span * 4..(span + sector) * 4]);
+        let same = vec![Entry { tracks: vec![(1, 1)], frame450: vec![here] }];
+        assert!(pressing_offsets(&same, 0, &window).is_empty());
+    }
+
+    #[test]
+    fn frame_checksum_weights_samples_by_position_in_the_sector() {
+        assert_eq!(frame_checksum(&[1, 0, 0, 0, 2, 0, 0, 0]), 5);
     }
 
     #[test]

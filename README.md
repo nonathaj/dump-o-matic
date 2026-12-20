@@ -40,7 +40,11 @@ Set `drives.read_offset` to your drive's value from
 know the drive — a pure audio CD has no data track to measure it from.
 
 `identify` looks the disc ID up in MusicBrainz and checks every track against
-AccurateRip; a track that matches no other submitter's rip stops filing. If several
+AccurateRip; a track that matches no other submitter's rip stops filing. A pressing can
+hold the same audio a few samples from where other plants put it, and then no track
+matches at all; the offset between them is found from AccurateRip's per-track frame-450
+checksums, and the rip passes if every track matches at it, which the preview reports as
+`accurate (180) at +6`. The files are made from the rip as read. If several
 releases share the disc ID, it lists them and files nothing until you pick one with
 `--release <id>`. A disc MusicBrainz has no ID for, whose release it does have, can be
 named the same way: the release's medium is chosen by its tracks (the same number, each
