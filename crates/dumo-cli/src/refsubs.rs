@@ -57,24 +57,52 @@ pub fn check(cfg: &Config, tv_id: u64, proposals: &[(&str, &TitleMatch)]) -> Res
             episodes.push(key);
         }
     }
-    let references = load_references(cfg, &client, tv_id, &episodes);
-    let names: Vec<String> = episodes
-        .iter()
-        .map(|(s, e)| format!("S{s:02}E{e:02}"))
-        .collect();
+    let mut references = load_references(cfg, &client, tv_id, &episodes);
 
     let titles: Vec<Phrases> = proposals
         .iter()
         .map(|(job_id, m)| title_phrases(cfg, job_id, &m.title_name))
         .collect();
-    let verdicts: Vec<Verdict> = proposals
+    let verdicts_against = |episodes: &[(u32, u32)], references: &[Option<Phrases>]| {
+        proposals
+            .iter()
+            .zip(&titles)
+            .map(|((_, m), title)| {
+                let key = (m.episode.season, m.episode.number);
+                let idx = episodes.iter().position(|e| *e == key).unwrap_or(0);
+                transcript::check(title, references, idx)
+            })
+            .collect::<Vec<Verdict>>()
+    };
+    let mut verdicts = verdicts_against(&episodes, &references);
+    // A title that hardly matches the episode proposed for it, and matches none of the
+    // others proposed, may be an episode outside them: disc 2 of a set taken to start at
+    // episode 5 when disc 1 held five, so that its first title, episode 9, was proposed as
+    // episode 5. Against the proposed episodes alone that read as inconclusive, which does
+    // not stop filing. So such a title is checked against the rest of its season as well.
+    let unmatched: Vec<u32> = proposals
         .iter()
-        .zip(&titles)
-        .map(|((_, m), title)| {
-            let key = (m.episode.season, m.episode.number);
-            let idx = episodes.iter().position(|e| *e == key).unwrap_or(0);
-            transcript::check(title, &references, idx)
-        })
+        .zip(&verdicts)
+        .filter(|(_, v)| transcript::barely_matches(v))
+        .map(|((_, m), _)| m.episode.season)
+        .collect();
+    if !unmatched.is_empty() {
+        let rest = rest_of_seasons(cfg, tv_id, &unmatched, &episodes);
+        if !rest.is_empty() {
+            println!(
+                "  {} title(s) hardly match the episode proposed; checking them against the \
+                 other {} episode(s) of the season too",
+                proposals.iter().zip(&verdicts).filter(|(_, v)| transcript::barely_matches(v)).count(),
+                rest.len()
+            );
+            references.extend(load_references(cfg, &client, tv_id, &rest));
+            episodes.extend(rest);
+            verdicts = verdicts_against(&episodes, &references);
+        }
+    }
+    let names: Vec<String> = episodes
+        .iter()
+        .map(|(s, e)| format!("S{s:02}E{e:02}"))
         .collect();
     let (verdicts, note) = if verdicts.iter().any(|v| matches!(v, Verdict::Contradicted { .. })) {
         match by_the_sites_numbering(cfg, tv_id, proposals, &titles) {
@@ -129,6 +157,31 @@ pub fn check(cfg: &Config, tv_id: u64, proposals: &[(&str, &TitleMatch)]) -> Res
             of: proposals.len(),
         }
     })
+}
+
+/// The episodes of `seasons` (by TMDB's listing) not already in `have`, in order. Empty
+/// when TMDB cannot be asked.
+fn rest_of_seasons(cfg: &Config, tv_id: u64, seasons: &[u32], have: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let Ok(tmdb) = dumo_identify::tmdb::TmdbClient::from_config(&cfg.api) else {
+        return Vec::new();
+    };
+    let mut wanted: Vec<u32> = seasons.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut rest = Vec::new();
+    for season in wanted {
+        let Ok(listing) = tmdb.season(tv_id, season) else {
+            continue;
+        };
+        rest.extend(
+            listing
+                .episodes
+                .iter()
+                .map(|e| (season, e.number))
+                .filter(|k| !have.contains(k)),
+        );
+    }
+    rest
 }
 
 /// Verdicts for every proposal under the subtitle site's own numbering, when that

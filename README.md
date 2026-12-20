@@ -313,8 +313,12 @@ reference subtitle of that episode. A synopsis says what an episode is about; a 
 says what is spoken in it, so the comparison is of three-word phrases. On one season's
 captions, different episodes shared at most 5% of their phrases, and a title is confirmed
 only at 25% or more and three times any other episode checked. A title whose dialogue
-belongs to another episode stops the filing. Downloads are metered per day, so each
-reference is cached under `<staging>/cache/subtitles` and fetched only once.
+belongs to another episode stops the filing. A title that shares under 25% with the
+episode proposed for it, and with every other one proposed, is also checked against the
+rest of its season: TNG season 6 disc 2 was taken to start at episode 5, four episodes to a
+disc, where disc 1 held five, and its first title, 3% like episode 5, is 86% episode 9.
+Downloads are metered per day, so each reference is cached under
+`<staging>/cache/subtitles` and fetched only once.
 
 Some discs defeat the episode matcher: a Blu-ray of a sitcom can carry each episode two or
 three times — the broadcast cut, an extended cut, a version with commentary tracks — in

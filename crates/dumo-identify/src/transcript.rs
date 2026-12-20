@@ -182,6 +182,13 @@ pub fn check(title: &Phrases, references: &[Option<Phrases>], proposed: usize) -
     }
 }
 
+/// Whether a verdict is inconclusive because the title shares too little with the
+/// episode proposed, rather than because two episodes ran close: such a title may be an
+/// episode not among those checked.
+pub fn barely_matches(v: &Verdict) -> bool {
+    matches!(v, Verdict::Inconclusive { share, .. } if *share < MIN_SAME_SHARE)
+}
+
 /// Which reference a title's dialogue belongs to, choosing freely among all of them.
 ///
 /// For a disc whose titles follow no order the matcher can lean on, or hold more titles
@@ -222,6 +229,14 @@ mod tests {
             out.push(' ');
         }
         out
+    }
+
+    #[test]
+    fn only_too_little_in_common_counts_as_barely_matching() {
+        assert!(barely_matches(&Verdict::Inconclusive { share: 0.02, next_best: 0.03 }));
+        assert!(!barely_matches(&Verdict::Inconclusive { share: 0.4, next_best: 0.3 }));
+        assert!(!barely_matches(&Verdict::Confirmed { share: 0.8, next_best: 0.02 }));
+        assert!(!barely_matches(&Verdict::Unchecked));
     }
 
     #[test]
